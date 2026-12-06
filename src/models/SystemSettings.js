@@ -15,20 +15,20 @@ const SystemSettingsSchema = new mongoose.Schema(
     templates: {
       userRegistration: {
         enabled: { type: Boolean, default: true },
-        subject: { type: String, default: "Welcome to Task Manager" },
+        subject: { type: String, default: "Welcome to Task Manager — Your Login Credentials & Access Link" },
         body: {
           type: String,
           default:
-            "Hello {name},\n\nWelcome to Task Manager. Your account has been created successfully.\n\nYou can log in on the website or download the mobile app using the links below:\n\n--------------------------------------------------\nAccess Task Manager\n--------------------------------------------------\nWebsite (login): {websiteUrl}\nGoogle Play Store: {googlePlayUrl}\nApple App Store: {appleStoreUrl} (iOS link coming soon — placeholder)\n\nBest regards,\nTask Manager System",
+            "Hello {name},\n\nWelcome to Task Manager! Your workspace account has been created and is ready for you.\n\n--------------------------------------------------\nYour Login Credentials\n--------------------------------------------------\nEmail / Username: {email}\nPassword: {password}\nRole: {role}\n\nPlease keep your login details safe and update your password after your first sign-in.\n\n--------------------------------------------------\nAccess Task Manager\n--------------------------------------------------\nWebsite (login): {websiteUrl}\nGoogle Play Store: {googlePlayUrl}\nApple App Store: {appleStoreUrl}\n\nBest regards,\nTask Manager System",
         },
       },
       managerRegistration: {
         enabled: { type: Boolean, default: true },
-        subject: { type: String, default: "Manager Account Created — Task Manager" },
+        subject: { type: String, default: "Welcome to Task Manager — Manager Account & Login Credentials" },
         body: {
           type: String,
           default:
-            "Hello {name},\n\nYour manager account has been created on Task Manager. You can now log in to manage tasks and your team.\n\nUse the website or mobile apps below:\n\n--------------------------------------------------\nAccess Task Manager\n--------------------------------------------------\nWebsite (login): {websiteUrl}\nGoogle Play Store: {googlePlayUrl}\nApple App Store: {appleStoreUrl} (iOS link coming soon — placeholder)\n\nBest regards,\nTask Manager System",
+            "Hello {name},\n\nWelcome to Task Manager! Your Manager account has been created so you can oversee projects, tasks, and your team.\n\n--------------------------------------------------\nYour Login Credentials\n--------------------------------------------------\nEmail / Username: {email}\nPassword: {password}\nRole: {role}\n\nPlease keep your login details safe and update your password after your first sign-in.\n\n--------------------------------------------------\nAccess Task Manager\n--------------------------------------------------\nWebsite (login): {websiteUrl}\nGoogle Play Store: {googlePlayUrl}\nApple App Store: {appleStoreUrl}\n\nBest regards,\nTask Manager System",
         },
       },
       forgotPassword: {

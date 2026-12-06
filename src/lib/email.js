@@ -3,9 +3,11 @@ const SystemSettings = require("../models/SystemSettings");
 const { decrypt } = require("../lib/encryption");
 const {
   getAppAccessVariables,
+  formatCredentialsSection,
   formatAppAccessSection,
   getUserRegistrationBody,
   getManagerRegistrationBody,
+  buildWelcomeEmailHtml,
 } = require("./appAccessLinks");
 
 
@@ -64,12 +66,12 @@ async function sendSystemEmail({ to, templateKey, variables = {} }) {
       },
       userRegistration: {
         enabled: true,
-        subject: "Welcome to Task Manager",
+        subject: "Welcome to Task Manager — Your Login Credentials & Access Link",
         body: getUserRegistrationBody(),
       },
       managerRegistration: {
         enabled: true,
-        subject: "Manager Account Created — Task Manager",
+        subject: "Welcome to Task Manager — Manager Account & Login Credentials",
         body: getManagerRegistrationBody(),
       },
       userBlocked: {
@@ -149,6 +151,10 @@ async function sendSystemEmail({ to, templateKey, variables = {} }) {
 
     // Always supply app access link variables and sensible defaults
     const accessVars = getAppAccessVariables();
+    const rawPassword = String(variables.password || "");
+    const passwordDisplay = rawPassword.trim()
+      ? rawPassword
+      : "You will be prompted to create a password on first login";
     const mergedVariables = {
       name: "User",
       email: to,
@@ -158,6 +164,7 @@ async function sendSystemEmail({ to, templateKey, variables = {} }) {
       status: "active",
       ...accessVars,
       ...variables,
+      password: passwordDisplay,
       websiteUrl: variables.websiteUrl || accessVars.websiteUrl,
       googlePlayUrl: variables.googlePlayUrl || accessVars.googlePlayUrl,
       appleStoreUrl: variables.appleStoreUrl || accessVars.appleStoreUrl,
@@ -170,11 +177,25 @@ async function sendSystemEmail({ to, templateKey, variables = {} }) {
       body = body.replace(placeholder, mergedVariables[key] ?? "");
     });
 
-    // Ensure registration emails always include website + store links even if
-    // the saved DB template is an older version without placeholders.
-    if (templateKey === "userRegistration" || templateKey === "managerRegistration") {
+    const isRegistrationTemplate = templateKey === "userRegistration" || templateKey === "managerRegistration";
+
+    // Ensure registration emails always include login credentials and website/app links
+    // even if the saved DB template is an older version without credential/link placeholders.
+    if (isRegistrationTemplate) {
+      const hasCredentials =
+        /Email\s*\/?\s*Username:/i.test(body) ||
+        (/Password:/i.test(body) && body.includes(mergedVariables.email));
+      if (!hasCredentials) {
+        body = `${body.trim()}\n${formatCredentialsSection({
+          email: mergedVariables.email,
+          username: mergedVariables.username,
+          password: rawPassword,
+          role: mergedVariables.role,
+        })}`;
+      }
+
       const hasPlay = /play\.google\.com/i.test(body);
-      const hasWebsite = /task\.se7eninc\.com|\{websiteUrl\}/i.test(body) || /Access Task Manager/i.test(body);
+      const hasWebsite = /task\.se7eninc\.com|Website \(login\):|Access Task Manager/i.test(body) || body.includes(mergedVariables.websiteUrl);
       if (!hasPlay || !hasWebsite) {
         body = `${body.trim()}\n${formatAppAccessSection(accessVars)}`;
       }
@@ -191,6 +212,21 @@ async function sendSystemEmail({ to, templateKey, variables = {} }) {
       subject,
       text: body,
     };
+
+    if (isRegistrationTemplate) {
+      mailOptions.html = buildWelcomeEmailHtml({
+        templateKey,
+        name: mergedVariables.name,
+        email: mergedVariables.email,
+        username: mergedVariables.username,
+        password: rawPassword,
+        role: mergedVariables.role,
+        websiteUrl: mergedVariables.websiteUrl,
+        googlePlayUrl: mergedVariables.googlePlayUrl,
+        appleStoreUrl: mergedVariables.appleStoreUrl,
+        rawBody: body,
+      });
+    }
 
     const info = await transporter.sendMail(mailOptions);
     console.log(`Email sent: ${info.messageId}`);

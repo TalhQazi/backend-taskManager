@@ -130,8 +130,14 @@ router.post("/", requireAuth, requireRole(["super-admin", "admin"]), async (req,
       sendSystemEmail({
         to: email,
         templateKey,
-        variables: { name, email, role, ...getAppAccessVariables() },
-      }).catch((err) => console.error("Error sending user registration email:", err));
+        variables: { name, email, password, role, ...getAppAccessVariables() },
+      })
+        .then((result) => {
+          if (result && !result.sent) {
+            console.warn("User registration welcome email not sent:", result.reason);
+          }
+        })
+        .catch((err) => console.error("Error sending user registration email:", err));
     }
 
     return res.status(201).json({ item: employeeToUser(created.toObject()) });

@@ -7,6 +7,7 @@ const WebsiteCheck = require("../models/WebsiteCheck");
 const WebsiteIncident = require("../models/WebsiteIncident");
 const { dispatchAlert } = require("../utils/alertManager");
 const { getStorageHealth } = require("../utils/storageTelemetry");
+const { getNetworkHealth } = require("../utils/networkTelemetry");
 
 async function deduplicateServers() {
   try {
@@ -106,6 +107,14 @@ exports.getSystemStats = async (req, res) => {
       disk = null;
     }
 
+    let network = null;
+    try {
+      const netHealth = await getNetworkHealth();
+      network = netHealth?.summary || null;
+    } catch (netErr) {
+      console.error("Failed to read network stats:", netErr.message);
+    }
+
     res.json({
       hostname: os.hostname(),
       platform: os.platform(),
@@ -115,6 +124,7 @@ exports.getSystemStats = async (req, res) => {
       cpuUsage,
       ram: { total: totalMem, used: usedMem, free: freeMem },
       disk,
+      network,
     });
   } catch (err) {
     console.error(err);
@@ -189,13 +199,22 @@ async function recordHostTelemetry() {
       await server.save();
     }
 
+    let networkInKBps = 0;
+    let networkOutKBps = 0;
+    try {
+      const netHealth = await getNetworkHealth();
+      // Convert Mbps to KB/s (1 Mbps = 125 KB/s)
+      networkInKBps = Math.round((netHealth?.summary?.rxMbps || 0) * 125);
+      networkOutKBps = Math.round((netHealth?.summary?.txMbps || 0) * 125);
+    } catch {}
+
     await ServerMetric.create({
       serverId: server._id,
       cpuUsagePercent,
       memoryUsagePercent,
       diskUsagePercent,
-      networkInKBps: 0,
-      networkOutKBps: 0,
+      networkInKBps,
+      networkOutKBps,
     });
   } catch (err) {
     // catch telemetry errors silently
@@ -336,6 +355,16 @@ exports.getStorageHealth = async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: { message: "Failed to fetch storage health" } });
+  }
+};
+
+exports.getNetworkHealth = async (_req, res) => {
+  try {
+    const payload = await getNetworkHealth();
+    res.json(payload);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: { message: "Failed to fetch network / LAN card health" } });
   }
 };
 

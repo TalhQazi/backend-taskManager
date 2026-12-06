@@ -386,7 +386,7 @@ async function logActivity(req, action, resourceType, resourceId, resourceName, 
 }
 
 function escapeRegExp(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\$&");
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 
@@ -437,14 +437,17 @@ router.get("/", requireAuth, async (req, res, next) => {
     // 3. Search Filter
     if (searchQ) {
       const searchRegex = new RegExp(escapeRegExp(searchQ), "i");
-      conditions.push({ 
-        $or: [
-          { title: searchRegex }, 
-          { description: searchRegex },
-          { assignees: { $elemMatch: { $regex: searchRegex } } },
-          { assignee: searchRegex }
-        ] 
-      });
+      const normalizedTaskNum = searchQ.replace(/^#/, "").trim();
+      const orClauses = [
+        { title: searchRegex },
+        { description: searchRegex },
+        { assignees: { $elemMatch: { $regex: searchRegex } } },
+        { assignee: searchRegex },
+      ];
+      if (/^\d+$/.test(normalizedTaskNum)) {
+        orClauses.push({ taskNumber: Number(normalizedTaskNum) });
+      }
+      conditions.push({ $or: orClauses });
     }
 
     // 4. Status Filter
@@ -1054,6 +1057,11 @@ const taskAttachmentsUpload = multer({
   limits: { fileSize: 1024 * 1024 * 1024 /* 1GB */ },
 });
 
+const taskChunkUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 /* 25MB per chunk */ },
+});
+
 router.post("/attachments/upload", requireAuth, taskAttachmentsUpload.array("files", 10), async (req, res, next) => {
   try {
     const files = req.files || [];
@@ -1070,6 +1078,85 @@ router.post("/attachments/upload", requireAuth, taskAttachmentsUpload.array("fil
     return res.status(201).json({ items });
   } catch (err) {
     console.error("POST /api/tasks/attachments/upload Error:", err);
+    return next(err);
+  }
+});
+
+// Chunked multipart upload so long recorded videos reliably bypass reverse-proxy request caps
+router.post("/attachments/upload-chunk", requireAuth, taskChunkUpload.single("chunk"), async (req, res, next) => {
+  try {
+    const file = req.file;
+    if (!file || !file.buffer) {
+      return res.status(400).json({ error: { message: "No chunk data provided" } });
+    }
+
+    const rawUploadId = String(req.body?.uploadId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    const chunkIndex = Number(req.body?.chunkIndex);
+    const totalChunks = Number(req.body?.totalChunks);
+    const origName = String(req.body?.fileName || file.originalname || "video.webm");
+    const mimeType = String(req.body?.mimeType || file.mimetype || "video/webm");
+
+    if (!rawUploadId || !Number.isInteger(chunkIndex) || !Number.isInteger(totalChunks) || totalChunks < 1 || chunkIndex < 0 || chunkIndex >= totalChunks) {
+      return res.status(400).json({ error: { message: "Invalid chunk metadata" } });
+    }
+
+    const chunksRoot = path.join(taskAttachmentsDir, ".chunks", rawUploadId);
+    await fs.promises.mkdir(chunksRoot, { recursive: true });
+    await fs.promises.writeFile(path.join(chunksRoot, String(chunkIndex)), file.buffer);
+
+    if (chunkIndex < totalChunks - 1) {
+      return res.json({ done: false, chunkIndex });
+    }
+
+    // Verify all chunks exist before assembling
+    for (let i = 0; i < totalChunks; i++) {
+      if (!fs.existsSync(path.join(chunksRoot, String(i)))) {
+        return res.status(400).json({ error: { message: `Missing chunk ${i} during assembly` } });
+      }
+    }
+
+    let ext = path.extname(origName || "");
+    if (!ext && mimeType) {
+      const sub = mimeType.split("/")[1] || "";
+      if (sub) ext = `.${sub.split(";")[0]}`;
+    }
+    const finalFilename = `${Date.now()}-${Math.random().toString(36).substring(2, 9)}${ext || ".webm"}`;
+    const finalPath = path.join(taskAttachmentsDir, finalFilename);
+
+    const writeStream = fs.createWriteStream(finalPath);
+    let totalSize = 0;
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkData = await fs.promises.readFile(path.join(chunksRoot, String(i)));
+        totalSize += chunkData.length;
+        await new Promise((resolve, reject) => {
+          const ok = writeStream.write(chunkData, (err) => (err ? reject(err) : resolve()));
+          if (!ok) writeStream.once("drain", resolve);
+        });
+      }
+      await new Promise((resolve, reject) => {
+        writeStream.end((err) => (err ? reject(err) : resolve()));
+      });
+    } catch (assembleErr) {
+      writeStream.destroy();
+      await fs.promises.unlink(finalPath).catch(() => {});
+      throw assembleErr;
+    } finally {
+      await fs.promises.rm(chunksRoot, { recursive: true, force: true }).catch(() => {});
+    }
+
+    return res.status(201).json({
+      done: true,
+      item: {
+        fileName: origName,
+        url: `/uploads/tasks/${finalFilename}`,
+        mimeType,
+        size: totalSize,
+        uploadedAt: new Date(),
+      },
+    });
+  } catch (err) {
+    console.error("POST /api/tasks/attachments/upload-chunk Error:", err);
     return next(err);
   }
 });

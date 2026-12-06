@@ -461,10 +461,11 @@ app.get(["/api/s3-proxy/*", "/api/files/*"], optionalAuth, async (req, res) => {
       return res.status(400).json({ error: { message: "Missing file key" } });
     }
 
-    const { stream, contentType, contentLength } = await getFromS3(s3Key);
+    const { stream, contentType, contentLength, localPath } = await getFromS3(s3Key);
 
     // Set proper headers for caching and content type
     res.set("Content-Type", contentType);
+    res.set("Accept-Ranges", "bytes");
     if (contentLength) {
       res.set("Content-Length", String(contentLength));
     }
@@ -483,6 +484,24 @@ app.get(["/api/s3-proxy/*", "/api/files/*"], optionalAuth, async (req, res) => {
     }
 
     // Pipe the stream directly to the response
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && localPath && contentLength > 0) {
+      stream.destroy();
+      const match = String(rangeHeader).match(/bytes=(\d*)-(\d*)/);
+      if (match) {
+        const start = match[1] ? parseInt(match[1], 10) : 0;
+        const end = match[2] ? Math.min(parseInt(match[2], 10), contentLength - 1) : contentLength - 1;
+        if (start >= 0 && start <= end && end < contentLength) {
+          res.status(206);
+          res.set("Content-Range", `bytes ${start}-${end}/${contentLength}`);
+          res.set("Content-Length", String(end - start + 1));
+          return fs.createReadStream(localPath, { start, end }).pipe(res);
+        }
+      }
+      res.status(416);
+      res.set("Content-Range", `bytes */${contentLength}`);
+      return res.end();
+    }
     stream.pipe(res);
   } catch (err) {
     if (

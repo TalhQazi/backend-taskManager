@@ -1023,10 +1023,17 @@ router.post("/", requireAuth, async (req, res, next) => {
             variables: {
               name: created.name,
               email: created.email,
+              password: parsed.data.password || "",
               role: created.userRole || created.role || "employee",
               ...require("../lib/appAccessLinks").getAppAccessVariables(),
             },
-          }).catch((err) => console.error("Welcome email failed:", err))
+          })
+            .then((result) => {
+              if (result && !result.sent) {
+                console.warn("Welcome email not sent for employee:", created.email, result.reason);
+              }
+            })
+            .catch((err) => console.error("Welcome email failed:", err))
         : Promise.resolve(),
     ]).catch(() => {});
     

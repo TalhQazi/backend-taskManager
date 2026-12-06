@@ -148,6 +148,7 @@ async function getFromS3(key) {
         stream: fs.createReadStream(localPath),
         contentType,
         contentLength: stats.size,
+        localPath,
       };
     }
   }

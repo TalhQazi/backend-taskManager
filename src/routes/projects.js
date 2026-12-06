@@ -353,7 +353,7 @@ router.post("/", requireAuth, async (req, res, next) => {
 
 // Optimized GET all projects with task stats using aggregation
 function escapeRegExp(s) {
-  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\$&");
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 router.get("/", requireAuth, async (req, res, next) => {
@@ -379,6 +379,7 @@ router.get("/", requireAuth, async (req, res, next) => {
             { name: searchRegex }, 
             { description: searchRegex },
             { category: searchRegex },
+            { teamLead: searchRegex },
             { assignees: { $elemMatch: { $regex: searchRegex } } }
           ] 
         } 
