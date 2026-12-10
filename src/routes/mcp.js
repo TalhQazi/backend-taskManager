@@ -1,14 +1,17 @@
 const express = require("express");
 const path = require("path");
+const crypto = require("crypto");
 const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
-const { requireAuth } = require("../middleware/auth");
+const { requireAuth, requireRole } = require("../middleware/auth");
+const { cacheWrap, cacheDel } = require("../lib/cache");
 
 const router = express.Router();
 
 const Task = require("../models/Task");
 const Project = require("../models/Project");
 const Employee = require("../models/Employee");
+const SystemSettings = require("../models/SystemSettings");
 
 const MCP_SERVER_FILE = path.resolve(__dirname, "../mcp/server.js");
 
@@ -50,49 +53,87 @@ const MCP_TOOLS = [
   },
 ];
 
+const MCP_SECRETS_CACHE_KEY = "mcp:config:secrets";
+const DEFAULT_MCP_API_KEY = "taskmanager-mcp-key-2026";
+
+async function getActiveMcpSecrets() {
+  return cacheWrap(MCP_SECRETS_CACHE_KEY, async () => {
+    let dbKey = "";
+    let updatedAt = null;
+    let updatedBy = "";
+
+    if (mongoose.connection.readyState === 1) {
+      try {
+        const sys = await SystemSettings.findOne({ key: "global" }).select("mcpConfig").lean();
+        dbKey = String(sys?.mcpConfig?.apiKey || "").trim();
+        updatedAt = sys?.mcpConfig?.updatedAt || null;
+        updatedBy = sys?.mcpConfig?.updatedBy || "";
+      } catch (err) {
+        console.error("[MCP] Failed to load SystemSettings.mcpConfig:", err.message);
+      }
+    }
+
+    const envKeys = [
+      process.env.TASK_MANAGER_API_KEY,
+      process.env.MCP_API_KEY,
+      process.env.SERVER_AGENT_API_KEY,
+    ]
+      .map((v) => String(v || "").trim())
+      .filter(Boolean);
+
+    const configured = [dbKey, ...envKeys].filter(Boolean);
+    const source = dbKey ? "database" : envKeys.length > 0 ? "env" : "default";
+    const primaryKey = configured.length > 0 ? configured[0] : DEFAULT_MCP_API_KEY;
+    const acceptedKeys = configured.length > 0 ? [...new Set(configured)] : [DEFAULT_MCP_API_KEY];
+
+    return { primaryKey, acceptedKeys, source, updatedAt, updatedBy };
+  }, 30);
+}
+
 // Helper: MCP & ChatGPT Authentication Middleware
-function requireMcpAuth(req, res, next) {
-  const configuredSecret =
-    process.env.MCP_API_KEY ||
-    process.env.SERVER_AGENT_API_KEY ||
-    "taskmanager-mcp-key-2026";
+async function requireMcpAuth(req, res, next) {
+  try {
+    const { acceptedKeys } = await getActiveMcpSecrets();
 
-  // 1. Check X-API-Key header or query param
-  const apiKey = req.headers["x-api-key"] || req.query.apiKey;
-  if (apiKey && apiKey === configuredSecret) {
-    req.user = { role: "admin", email: "chatgpt@taskmanager.local", name: "ChatGPT Action" };
-    return next();
-  }
-
-  // 2. Check Authorization header (Bearer ...)
-  const authHeader = req.headers.authorization || "";
-  if (authHeader.startsWith("Bearer ")) {
-    const token = authHeader.slice(7).trim();
-    if (token === configuredSecret) {
+    // 1. Check X-API-Key header or query param
+    const apiKey = String(req.headers["x-api-key"] || req.query.apiKey || "").trim();
+    if (apiKey && acceptedKeys.includes(apiKey)) {
       req.user = { role: "admin", email: "chatgpt@taskmanager.local", name: "ChatGPT Action" };
       return next();
     }
 
-    // Try standard JWT verification
-    try {
-      const secret = process.env.JWT_SECRET;
-      if (secret) {
-        const payload = jwt.verify(token, secret);
-        req.user = payload;
-        req.user._id = String(payload.sub || payload.id || payload._id || "");
+    // 2. Check Authorization header (Bearer ...)
+    const authHeader = req.headers.authorization || "";
+    if (authHeader.startsWith("Bearer ")) {
+      const token = authHeader.slice(7).trim();
+      if (acceptedKeys.includes(token)) {
+        req.user = { role: "admin", email: "chatgpt@taskmanager.local", name: "ChatGPT Action" };
         return next();
       }
-    } catch {
-      // Continue to unauthorized response
-    }
-  }
 
-  return res.status(401).json({
-    error: {
-      message: "Unauthorized. Please provide a valid API key (X-API-Key header) or Bearer token.",
-      code: "INVALID_CREDENTIALS",
-    },
-  });
+      // Try standard JWT verification
+      try {
+        const secret = process.env.JWT_SECRET;
+        if (secret) {
+          const payload = jwt.verify(token, secret);
+          req.user = payload;
+          req.user._id = String(payload.sub || payload.id || payload._id || "");
+          return next();
+        }
+      } catch {
+        // Continue to unauthorized response
+      }
+    }
+
+    return res.status(401).json({
+      error: {
+        message: "Unauthorized. Please provide a valid API key (X-API-Key header) or Bearer token.",
+        code: "INVALID_CREDENTIALS",
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
 }
 
 // -------------------------------------------------------------
@@ -394,10 +435,8 @@ router.get("/status", requireAuth, async (req, res, next) => {
     const protocol =
       req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
     const openApiUrl = `${protocol}://${host}/api/mcp/openapi.json`;
-    const chatgptApiKey =
-      process.env.MCP_API_KEY ||
-      process.env.SERVER_AGENT_API_KEY ||
-      "taskmanager-mcp-key-2026";
+    const mcpSecretInfo = await getActiveMcpSecrets();
+    const chatgptApiKey = mcpSecretInfo.primaryKey;
 
     const antigravityConfig = {
       mcpServers: {
@@ -449,6 +488,9 @@ router.get("/status", requireAuth, async (req, res, next) => {
       tools: MCP_TOOLS,
       openApiUrl,
       chatgptApiKey,
+      chatgptApiKeySource: mcpSecretInfo.source,
+      chatgptApiKeyUpdatedAt: mcpSecretInfo.updatedAt,
+      chatgptApiKeyUpdatedBy: mcpSecretInfo.updatedBy,
       stats: {
         totalTasks,
         totalProjects,
@@ -463,6 +505,55 @@ router.get("/status", requireAuth, async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+});
+
+// -------------------------------------------------------------
+// PUT /api/mcp/api-key - save, generate, or reset the DB-stored MCP/ChatGPT API key
+// -------------------------------------------------------------
+router.put("/api-key", requireAuth, requireRole(["super-admin", "admin"]), async (req, res, next) => {
+  try {
+    const action = String(req.body?.action || "save").toLowerCase().trim();
+    const actor = String(req.user?.name || req.user?.username || req.user?.email || "Admin");
+    let nextKey = "";
+
+    if (action === "generate") {
+      nextKey = `se7en_mcp_${crypto.randomBytes(20).toString("hex")}`;
+    } else if (action === "reset") {
+      nextKey = "";
+    } else {
+      nextKey = String(req.body?.apiKey || "").trim();
+      if (nextKey.length < 8) {
+        return res.status(400).json({
+          error: { message: "API key must be at least 8 characters long." },
+        });
+      }
+    }
+
+    await SystemSettings.findOneAndUpdate(
+      { key: "global" },
+      {
+        $set: {
+          "mcpConfig.apiKey": nextKey,
+          "mcpConfig.updatedAt": new Date(),
+          "mcpConfig.updatedBy": actor,
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    await cacheDel(MCP_SECRETS_CACHE_KEY);
+    const updated = await getActiveMcpSecrets();
+
+    return res.json({
+      ok: true,
+      chatgptApiKey: updated.primaryKey,
+      chatgptApiKeySource: updated.source,
+      chatgptApiKeyUpdatedAt: updated.updatedAt,
+      chatgptApiKeyUpdatedBy: updated.updatedBy,
+    });
+  } catch (err) {
+    return next(err);
   }
 });
 

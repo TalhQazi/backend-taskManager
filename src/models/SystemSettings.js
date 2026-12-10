@@ -145,6 +145,11 @@ const SystemSettingsSchema = new mongoose.Schema(
         default: [3, 5, 7],
       },
     },
+    mcpConfig: {
+      apiKey: { type: String, default: "" },
+      updatedAt: { type: Date, default: null },
+      updatedBy: { type: String, default: "" },
+    },
   },
   { timestamps: true }
 );
