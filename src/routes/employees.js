@@ -578,89 +578,116 @@ router.get("/me/dashboard", requireAuth, async (req, res, next) => {
     // Mirror the task-list accessibility scope (see routes/tasks.js): task
     // visibility is intentionally unrestricted, so the stat cards count every
     // task — matching exactly what the Tasks screen shows.
-    const [tasks, schedule, todayEntry, unreadMessages, weekEntries] = await Promise.all([
-      Task.find({})
-        .sort({ updatedAt: -1 })
-        .lean(),
-      Event.find({ assignee: employee.name }).sort({ createdAt: -1 }).limit(10).lean(),
-      TimeEntry.findOne({ employee: employee.name, date: { $gte: start, $lte: end } }).sort({ createdAt: -1 }).lean(),
-      Message.countDocuments({ type: "direct", recipient: employee.name, status: { $ne: "read" } }),
-      TimeEntry.find({ employee: employee.name, date: { $gte: startOfWeek, $lte: endOfWeek } }).lean(),
-    ]);
+    const dashboardCacheKey = `employees:me:dashboard:${String(employee._id)}:${start.toISOString().slice(0, 10)}`;
+    const payload = await cacheWrap(dashboardCacheKey, async () => {
+      const [taskCountsRows, recentTaskDocs, schedule, todayEntry, unreadMessages, weekEntries] = await Promise.all([
+        Task.aggregate([
+          {
+            $group: {
+              _id: { $toLower: { $ifNull: ["$status", ""] } },
+              count: { $sum: 1 },
+            },
+          },
+        ]),
+        Task.find({})
+          .sort({ updatedAt: -1, createdAt: -1 })
+          .limit(5)
+          .select("_id title status priority dueDate updatedAt createdAt")
+          .lean(),
+        Event.find({ assignee: employee.name })
+          .sort({ createdAt: -1 })
+          .limit(10)
+          .select("_id")
+          .lean(),
+        TimeEntry.findOne({ employee: employee.name, date: { $gte: start, $lte: end } })
+          .sort({ createdAt: -1 })
+          .select("clockIn clockOut status")
+          .lean(),
+        Message.countDocuments({ type: "direct", recipient: employee.name, status: { $ne: "read" } }),
+        TimeEntry.find({ employee: employee.name, date: { $gte: startOfWeek, $lte: endOfWeek } })
+          .select("totalHours clockInAt clockIn clockOutAt clockOut date")
+          .lean(),
+      ]);
 
-    // Calculate this week's hours worked
-    let hoursWorked = 0;
-    weekEntries.forEach((entry) => {
-      let hours = Number(entry.totalHours || 0);
-      if (hours === 0 && (entry.clockInAt || entry.clockIn) && !(entry.clockOutAt || entry.clockOut)) {
-        const startTime = entry.clockInAt ? new Date(entry.clockInAt).getTime() : new Date(entry.date).getTime();
-        const diffMs = Math.max(0, now.getTime() - startTime);
-        hours = Math.round((diffMs / (1000 * 60 * 60)) * 100) / 100;
+      // Calculate this week's hours worked
+      let hoursWorked = 0;
+      weekEntries.forEach((entry) => {
+        let hours = Number(entry.totalHours || 0);
+        if (hours === 0 && (entry.clockInAt || entry.clockIn) && !(entry.clockOutAt || entry.clockOut)) {
+          const startTime = entry.clockInAt ? new Date(entry.clockInAt).getTime() : new Date(entry.date).getTime();
+          const diffMs = Math.max(0, now.getTime() - startTime);
+          hours = Math.round((diffMs / (1000 * 60 * 60)) * 100) / 100;
+        }
+        hoursWorked += hours;
+      });
+      hoursWorked = Math.round(hoursWorked * 100) / 100;
+
+      // Weekly earnings from payRate / payType (OT after 40 hrs in the week)
+      const payRateVal = Number(String(employee.payRate || "0").replace(/[^0-9.]/g, "")) || 0;
+      const isMonthly = employee.payType === "monthly";
+      const weeklyOtThreshold = 40;
+
+      let earnings = 0;
+      if (isMonthly) {
+        const hourlyEquivalent = payRateVal / 160;
+        const regularHours = Math.min(hoursWorked, weeklyOtThreshold);
+        const overtimeHours = Math.max(0, hoursWorked - weeklyOtThreshold);
+        const regularPay = regularHours * hourlyEquivalent;
+        const overtimePay = overtimeHours * (hourlyEquivalent * 1.5);
+        earnings = regularPay + overtimePay;
+      } else {
+        const regularHours = Math.min(hoursWorked, weeklyOtThreshold);
+        const overtimeHours = Math.max(0, hoursWorked - weeklyOtThreshold);
+        const regularPay = regularHours * payRateVal;
+        const overtimePay = overtimeHours * (payRateVal * 1.5);
+        earnings = regularPay + overtimePay;
       }
-      hoursWorked += hours;
-    });
-    hoursWorked = Math.round(hoursWorked * 100) / 100;
+      earnings = Math.round(earnings * 100) / 100;
 
-    // Weekly earnings from payRate / payType (OT after 40 hrs in the week)
-    const payRateVal = Number(String(employee.payRate || "0").replace(/[^0-9.]/g, "")) || 0;
-    const isMonthly = employee.payType === "monthly";
-    const weeklyOtThreshold = 40;
+      const countsByStatus = Object.create(null);
+      let totalTasks = 0;
+      for (const row of taskCountsRows) {
+        const key = String(row._id || "");
+        const count = Number(row.count || 0);
+        countsByStatus[key] = (countsByStatus[key] || 0) + count;
+        totalTasks += count;
+      }
+      const completedTasks = countsByStatus["completed"] || 0;
+      const pendingTasks = countsByStatus["pending"] || 0;
+      const inProgressTasks = countsByStatus["in-progress"] || 0;
 
-    let earnings = 0;
-    if (isMonthly) {
-      const hourlyEquivalent = payRateVal / 160;
-      const regularHours = Math.min(hoursWorked, weeklyOtThreshold);
-      const overtimeHours = Math.max(0, hoursWorked - weeklyOtThreshold);
-      const regularPay = regularHours * hourlyEquivalent;
-      const overtimePay = overtimeHours * (hourlyEquivalent * 1.5);
-      earnings = regularPay + overtimePay;
-    } else {
-      const regularHours = Math.min(hoursWorked, weeklyOtThreshold);
-      const overtimeHours = Math.max(0, hoursWorked - weeklyOtThreshold);
-      const regularPay = regularHours * payRateVal;
-      const overtimePay = overtimeHours * (payRateVal * 1.5);
-      earnings = regularPay + overtimePay;
-    }
-    earnings = Math.round(earnings * 100) / 100;
-
-    const totalTasks = tasks.length;
-    const completedTasks = tasks.filter((t) => String(t.status || "").toLowerCase() === "completed").length;
-    const pendingTasks = tasks.filter((t) => String(t.status || "").toLowerCase() === "pending").length;
-    const inProgressTasks = tasks.filter((t) => String(t.status || "").toLowerCase() === "in-progress").length;
-
-    res.json({
-      item: {
-        earnings,
-        hoursWorked,
-        period: "week",
-        weekStart: startOfWeek.toISOString().slice(0, 10),
-        weekEnd: endOfWeek.toISOString().slice(0, 10),
-        tasks: {
-          total: totalTasks,
-          completed: completedTasks,
-          pending: pendingTasks,
-          inProgress: inProgressTasks,
-        },
-        clock: {
-          clockIn: todayEntry?.clockIn || "",
-          clockOut: todayEntry?.clockOut || "",
-          status: todayEntry?.status || "",
-        },
-        scheduleCount: schedule.length,
-        unreadMessages: Number(unreadMessages || 0),
-        recentTasks: tasks
-          .slice()
-          .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0) - new Date(a.updatedAt || a.createdAt || 0))
-          .slice(0, 5)
-          .map((t) => ({
+      return {
+        item: {
+          earnings,
+          hoursWorked,
+          period: "week",
+          weekStart: startOfWeek.toISOString().slice(0, 10),
+          weekEnd: endOfWeek.toISOString().slice(0, 10),
+          tasks: {
+            total: totalTasks,
+            completed: completedTasks,
+            pending: pendingTasks,
+            inProgress: inProgressTasks,
+          },
+          clock: {
+            clockIn: todayEntry?.clockIn || "",
+            clockOut: todayEntry?.clockOut || "",
+            status: todayEntry?.status || "",
+          },
+          scheduleCount: schedule.length,
+          unreadMessages: Number(unreadMessages || 0),
+          recentTasks: recentTaskDocs.map((t) => ({
             id: String(t._id),
             title: t.title,
             status: t.status,
             priority: t.priority,
             dueDate: t.dueDate ? new Date(t.dueDate).toISOString().slice(0, 10) : "",
           })),
-      },
-    });
+        },
+      };
+    }, 15);
+
+    res.json(payload);
   } catch (err) {
     next(err);
   }

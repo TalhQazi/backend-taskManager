@@ -4,6 +4,7 @@ const ThemeSchedule = require("../models/ThemeSchedule");
 const OrgThemeSettings = require("../models/OrgThemeSettings");
 const UserThemePreferences = require("../models/UserThemePreferences");
 const ThemeAuditLog = require("../models/ThemeAuditLog");
+const { cacheWrap } = require("../lib/cache");
 
 // --- Procedural SVG Assets for High-Performance Out-Of-The-Box Rendering ---
 const HALLOWEEN_ASSETS = {
@@ -227,116 +228,114 @@ async function resolveActiveTheme({
   systemReducedMotion = false,
   clientDate = new Date(),
 } = {}) {
-  let resolvedThemeKey = null;
-  let resolvedReason = "fallback_neutral";
+  const dateBucket = new Date(clientDate).toISOString().slice(0, 10);
+  const cacheKey = `theme:active:${orgId}:${userId || "anon"}:${systemReducedMotion ? 1 : 0}:${dateBucket}`;
+  return cacheWrap(cacheKey, async () => {
+    let resolvedThemeKey = null;
+    let resolvedReason = "fallback_neutral";
 
-  // Check Org Settings first to know if override is permitted
-  let orgSettings = null;
-  if (orgId) {
-    orgSettings = await OrgThemeSettings.findOne({ orgId }).lean();
-  }
+    // Fetch Org Settings and User Preferences in parallel
+    const [orgSettings, userPref] = await Promise.all([
+      orgId ? OrgThemeSettings.findOne({ orgId }).lean() : null,
+      userId ? UserThemePreferences.findOne({ userId }).lean() : null,
+    ]);
 
-  // Check User Preferences
-  let userPref = null;
-  if (userId) {
-    userPref = await UserThemePreferences.findOne({ userId }).lean();
-  }
+    const effectivePreferences = {
+      immersiveModeEnabled: userPref ? userPref.immersiveModeEnabled : true,
+      animationsEnabled: true,
+      reduceMotion: Boolean(systemReducedMotion || (userPref && userPref.reduceMotion)),
+      particlesEnabled: userPref ? userPref.particlesEnabled : true,
+      lowPerformanceMode: userPref ? userPref.lowPerformanceMode : false,
+      particleCap: 35,
+    };
 
-  const effectivePreferences = {
-    immersiveModeEnabled: userPref ? userPref.immersiveModeEnabled : true,
-    animationsEnabled: true,
-    reduceMotion: Boolean(systemReducedMotion || (userPref && userPref.reduceMotion)),
-    particlesEnabled: userPref ? userPref.particlesEnabled : true,
-    lowPerformanceMode: userPref ? userPref.lowPerformanceMode : false,
-    particleCap: 35,
-  };
+    // Step 1: System Accessibility Settings check
+    if (effectivePreferences.reduceMotion) {
+      effectivePreferences.animationsEnabled = false;
+      effectivePreferences.particlesEnabled = false;
+    }
 
-  // Step 1: System Accessibility Settings check
-  if (effectivePreferences.reduceMotion) {
-    effectivePreferences.animationsEnabled = false;
-    effectivePreferences.particlesEnabled = false;
-  }
+    if (orgSettings && orgSettings.disableAnimations) {
+      effectivePreferences.animationsEnabled = false;
+    }
 
-  if (orgSettings && orgSettings.disableAnimations) {
-    effectivePreferences.animationsEnabled = false;
-  }
+    // Step 2: User Explicit Override
+    const canUserOverride = !orgSettings || !orgSettings.enforceOrgTheme || orgSettings.allowUserOverride;
+    if (
+      canUserOverride &&
+      userPref &&
+      userPref.selectedThemeKey &&
+      userPref.selectedThemeKey !== "auto"
+    ) {
+      resolvedThemeKey = userPref.selectedThemeKey;
+      resolvedReason = "user_override";
+    }
 
-  // Step 2: User Explicit Override
-  const canUserOverride = !orgSettings || !orgSettings.enforceOrgTheme || orgSettings.allowUserOverride;
-  if (
-    canUserOverride &&
-    userPref &&
-    userPref.selectedThemeKey &&
-    userPref.selectedThemeKey !== "auto"
-  ) {
-    resolvedThemeKey = userPref.selectedThemeKey;
-    resolvedReason = "user_override";
-  }
+    // Step 3: Org Policy
+    if (!resolvedThemeKey && orgSettings && orgSettings.enforceOrgTheme && orgSettings.forcedThemeKey) {
+      resolvedThemeKey = orgSettings.forcedThemeKey;
+      resolvedReason = "org_enforced";
+    }
 
-  // Step 3: Org Policy
-  if (!resolvedThemeKey && orgSettings && orgSettings.enforceOrgTheme && orgSettings.forcedThemeKey) {
-    resolvedThemeKey = orgSettings.forcedThemeKey;
-    resolvedReason = "org_enforced";
-  }
-
-  // Step 4: Date Schedules (sorted by priority DESC)
-  if (!resolvedThemeKey) {
-    const schedules = await ThemeSchedule.find({ isActive: true }).sort({ priority: -1 }).lean();
-    for (const schedule of schedules) {
-      if (isDateInSchedule(schedule, clientDate)) {
-        resolvedThemeKey = schedule.themeKey;
-        resolvedReason = "schedule_match";
-        break;
+    // Step 4: Date Schedules (sorted by priority DESC)
+    if (!resolvedThemeKey) {
+      const schedules = await ThemeSchedule.find({ isActive: true }).sort({ priority: -1 }).lean();
+      for (const schedule of schedules) {
+        if (isDateInSchedule(schedule, clientDate)) {
+          resolvedThemeKey = schedule.themeKey;
+          resolvedReason = "schedule_match";
+          break;
+        }
       }
     }
-  }
 
-  // Step 5: Fallback Neutral
-  if (!resolvedThemeKey || resolvedThemeKey === "default-neutral") {
-    resolvedThemeKey = "default-neutral";
-    resolvedReason = "fallback_neutral";
-  }
-
-  // Fetch the theme record from DB
-  let themeDoc = await HolidayTheme.findOne({ themeKey: resolvedThemeKey, isActive: true }).lean();
-
-  if (!themeDoc) {
-    if (resolvedThemeKey === "default-neutral") {
-      themeDoc = DEFAULT_NEUTRAL_THEME;
-    } else {
-      // If requested theme not active or found, fall back to first active theme or default
-      const fallbackDoc = await HolidayTheme.findOne({ isActive: true }).sort({ priority: -1 }).lean();
-      themeDoc = fallbackDoc || DEFAULT_NEUTRAL_THEME;
-      resolvedThemeKey = themeDoc.themeKey;
+    // Step 5: Fallback Neutral
+    if (!resolvedThemeKey || resolvedThemeKey === "default-neutral") {
+      resolvedThemeKey = "default-neutral";
       resolvedReason = "fallback_neutral";
     }
-  }
 
-  // Fetch all theme assets for the resolved theme
-  const assetDocs = await ThemeAsset.find({ themeKey: resolvedThemeKey }).lean();
-  const formattedAssets = {
-    background: { desktop: null, tablet: null, mobile: null },
-    headerBanner: { desktop: null, tablet: null, mobile: null },
-    sideFrameLeft: { desktop: null, tablet: null, mobile: null },
-    sideFrameRight: { desktop: null, tablet: null, mobile: null },
-    bottomForeground: { desktop: null, tablet: null, mobile: null },
-    transientOverlay: { desktop: null, tablet: null, mobile: null },
-    particleSprite: { desktop: null, tablet: null, mobile: null },
-  };
+    // Fetch the theme record from DB
+    let themeDoc = await HolidayTheme.findOne({ themeKey: resolvedThemeKey, isActive: true }).lean();
 
-  for (const asset of assetDocs) {
-    if (formattedAssets[asset.assetType] && asset.deviceVariant) {
-      formattedAssets[asset.assetType][asset.deviceVariant] = asset;
+    if (!themeDoc) {
+      if (resolvedThemeKey === "default-neutral") {
+        themeDoc = DEFAULT_NEUTRAL_THEME;
+      } else {
+        // If requested theme not active or found, fall back to first active theme or default
+        const fallbackDoc = await HolidayTheme.findOne({ isActive: true }).sort({ priority: -1 }).lean();
+        themeDoc = fallbackDoc || DEFAULT_NEUTRAL_THEME;
+        resolvedThemeKey = themeDoc.themeKey;
+        resolvedReason = "fallback_neutral";
+      }
     }
-  }
 
-  return {
-    resolvedThemeKey,
-    resolvedReason,
-    theme: themeDoc,
-    assets: formattedAssets,
-    effectivePreferences,
-  };
+    // Fetch all theme assets for the resolved theme
+    const assetDocs = await ThemeAsset.find({ themeKey: resolvedThemeKey }).lean();
+    const formattedAssets = {
+      background: { desktop: null, tablet: null, mobile: null },
+      headerBanner: { desktop: null, tablet: null, mobile: null },
+      sideFrameLeft: { desktop: null, tablet: null, mobile: null },
+      sideFrameRight: { desktop: null, tablet: null, mobile: null },
+      bottomForeground: { desktop: null, tablet: null, mobile: null },
+      transientOverlay: { desktop: null, tablet: null, mobile: null },
+      particleSprite: { desktop: null, tablet: null, mobile: null },
+    };
+
+    for (const asset of assetDocs) {
+      if (formattedAssets[asset.assetType] && asset.deviceVariant) {
+        formattedAssets[asset.assetType][asset.deviceVariant] = asset;
+      }
+    }
+
+    return {
+      resolvedThemeKey,
+      resolvedReason,
+      theme: themeDoc,
+      assets: formattedAssets,
+      effectivePreferences,
+    };
+  }, 60);
 }
 
 /**

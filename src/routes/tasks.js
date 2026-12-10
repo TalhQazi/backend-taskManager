@@ -500,30 +500,31 @@ router.get("/", requireAuth, async (req, res, next) => {
 
     // 7. Expense Sheet status filter
     const expenseStatusQ = String(req.query.expenseStatus || "all").toLowerCase().trim();
-    const taskExpenseMap = await getTaskExpenseStatusMap();
-    if (expenseStatusQ && expenseStatusQ !== "all") {
-      if (expenseStatusQ === "none") {
-        const idsWithSheet = Array.from(taskExpenseMap.keys())
-          .filter((id) => mongoose.isValidObjectId(id))
-          .map((id) => new mongoose.Types.ObjectId(id));
-        if (idsWithSheet.length > 0) {
-          conditions.push({ _id: { $nin: idsWithSheet } });
-        }
-      } else {
-        const matchingIds = [];
-        for (const [tid, entry] of taskExpenseMap.entries()) {
-          if (matchesExpenseStatusFilter(entry, expenseStatusQ) && mongoose.isValidObjectId(tid)) {
-            matchingIds.push(new mongoose.Types.ObjectId(tid));
-          }
-        }
-        conditions.push({ _id: { $in: matchingIds } });
-      }
-    }
-
-    const filter = conditions.length > 0 ? { $and: conditions } : {};
 
     const cacheKey = `tasks:list:${role}:${req.user?.sub || ''}:p${page}:l${limit}:s${searchQ}:st${statusQ}:ec${excludeCompleted}:ex${expenseStatusQ}:pr${priorityQ}:so${sortQ}:pid${projectIdQ}:a${assigneeQ}:df${dueFromQ}:dt${dueToQ}`;
     const result = await cacheWrap(cacheKey, async () => {
+      const taskExpenseMap = await getTaskExpenseStatusMap();
+      const scopedConditions = [...conditions];
+      if (expenseStatusQ && expenseStatusQ !== "all") {
+        if (expenseStatusQ === "none") {
+          const idsWithSheet = Array.from(taskExpenseMap.keys())
+            .filter((id) => mongoose.isValidObjectId(id))
+            .map((id) => new mongoose.Types.ObjectId(id));
+          if (idsWithSheet.length > 0) {
+            scopedConditions.push({ _id: { $nin: idsWithSheet } });
+          }
+        } else {
+          const matchingIds = [];
+          for (const [tid, entry] of taskExpenseMap.entries()) {
+            if (matchesExpenseStatusFilter(entry, expenseStatusQ) && mongoose.isValidObjectId(tid)) {
+              matchingIds.push(new mongoose.Types.ObjectId(tid));
+            }
+          }
+          scopedConditions.push({ _id: { $in: matchingIds } });
+        }
+      }
+
+      const filter = scopedConditions.length > 0 ? { $and: scopedConditions } : {};
 
       const total = await Task.countDocuments(filter);
 

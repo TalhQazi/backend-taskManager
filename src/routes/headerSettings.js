@@ -1,6 +1,7 @@
 const express = require("express");
 const HeaderSettings = require("../models/HeaderSettings");
 const { requireAuth } = require("../middleware/auth");
+const { cacheWrap, cacheDel } = require("../lib/cache");
 const { getResolvedHolidayTheme } = require("../utils/holidayEngine");
 const { base64ToBuffer, uploadToS3 } = require("../lib/s3");
 
@@ -19,16 +20,17 @@ router.get("/", requireAuth, async (req, res, next) => {
       return res.status(401).json({ error: { message: "User not authenticated" } });
     }
 
-    let settings = await HeaderSettings.findOne({ userId }).lean();
-    if (!settings) {
-      // Create default settings if none exist
-      const doc = await HeaderSettings.create({ userId });
-      settings = doc.toObject();
-    }
-
-    // Resolve dynamic active holiday theme
-    const holidayTheme = await getResolvedHolidayTheme(userId);
-    settings.holidayTheme = holidayTheme;
+    const cacheKey = `headerSettings:user:${String(userId)}`;
+    const settings = await cacheWrap(cacheKey, async () => {
+      let docObj = await HeaderSettings.findOne({ userId }).lean();
+      if (!docObj) {
+        const doc = await HeaderSettings.create({ userId });
+        docObj = doc.toObject();
+      }
+      const holidayTheme = await getResolvedHolidayTheme(userId);
+      docObj.holidayTheme = holidayTheme;
+      return docObj;
+    }, 120);
 
     res.json({ item: settings });
   } catch (err) {
@@ -104,6 +106,7 @@ router.put("/", requireAuth, async (req, res, next) => {
       { new: true, upsert: true, setDefaultsOnInsert: true }
     ).lean();
 
+    await cacheDel(`headerSettings:user:${String(userId)}`);
     res.json({ item: settings });
   } catch (err) {
     next(err);
@@ -121,6 +124,7 @@ router.post("/reset", requireAuth, async (req, res, next) => {
     await HeaderSettings.deleteMany({ userId });
     const settings = await HeaderSettings.create({ userId });
 
+    await cacheDel(`headerSettings:user:${String(userId)}`);
     res.json({ item: settings.toObject(), message: "Reset to defaults" });
   } catch (err) {
     next(err);

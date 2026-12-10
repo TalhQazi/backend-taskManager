@@ -421,7 +421,11 @@ if (isDev) {
   }));
 }
 
-app.use("/uploads", express.static(uploadsDir));
+app.use("/uploads", express.static(uploadsDir, {
+  maxAge: "1d",
+  etag: true,
+  lastModified: true,
+}));
 
 app.get("/health", (_req, res) => {
   res.json({ ok: true });
@@ -700,142 +704,100 @@ const port = Number(process.env.PORT || 5000);
 
 connectDb()
   .then(async () => {
-    // Run S3 to Local Server migration script
-    try {
-      const { migrateS3ToLocalServer } = require("./utils/s3Migration");
-      migrateS3ToLocalServer().catch((err) => console.error("[S3 Migration Startup Error]:", err));
-    } catch (migErr) {
-      console.error("[S3 Migration Startup Import Error]:", migErr);
-    }
-
     // Initialize Redis cache (graceful — falls back to memory if unavailable)
     await initRedis();
-    
-    // Initialize default founder messages
-    await initializeMessages();
 
-    // Rename existing "UPH-Server" or "UPH Server" to "Se7en" in the Database
-    try {
-      const ServerModel = require("./models/Server");
-      const renameResult = await ServerModel.updateMany(
-        { name: { $in: ["UPH-Server", "UPH Server"] } },
-        { name: "Se7en" }
-      );
-      if (renameResult.modifiedCount > 0) {
-        console.log(`[Startup Migration] Renamed ${renameResult.modifiedCount} Server instances from UPH Server to Se7en.`);
+    httpServer.listen(port, () => {
+      console.log(`Backend listening on http://localhost:${port}`);
+      console.log(`WebSocket server ready`);
+    });
+
+    // Defer startup seeders, migrations, and cron sweeps until after HTTP is listening
+    // so initial client/mobile requests are never blocked on cold start.
+    setTimeout(async () => {
+      try {
+        const { migrateS3ToLocalServer } = require("./utils/s3Migration");
+        migrateS3ToLocalServer().catch((err) => console.error("[S3 Migration Startup Error]:", err));
+      } catch (migErr) {
+        console.error("[S3 Migration Startup Import Error]:", migErr);
       }
-    } catch (migErr) {
-      console.error("[Startup Migration] Error renaming UPH-Server:", migErr);
-    }
 
+      initializeMessages().catch((err) => console.error("[FounderMessages Startup Error]:", err));
 
-
-    // Initialize default compliance templates
-    const { initializeComplianceTemplates } = require("./utils/complianceSeeder");
-    await initializeComplianceTemplates();
-
-    // Initialize default alert rules
-    const { initializeAlertRules } = require("./utils/alertRuleSeeder");
-    await initializeAlertRules();
-
-    // Startup Backfill: Auto-assign sequential employeeNumber (EMP-0001...) to existing employees without one
-    try {
-      const EmployeeModel = require("./models/Employee");
-      const unnumberedEmployees = await EmployeeModel.find({
-        $or: [{ employeeNumber: { $exists: false } }, { employeeNumber: null }, { employeeNumber: "" }],
-      }).sort({ createdAt: 1, _id: 1 });
-
-      if (unnumberedEmployees.length > 0) {
-        console.log(`[Startup Migration] Assigning sequential employee numbers to ${unnumberedEmployees.length} existing employees...`);
-        let currentSeq = 1;
-        const highestEmp = await EmployeeModel.findOne({ employeeNumber: { $regex: /^EMP-\d+$/i } })
-          .sort({ employeeNumber: -1 })
-          .select("employeeNumber")
-          .lean();
-        if (highestEmp?.employeeNumber) {
-          const match = highestEmp.employeeNumber.match(/EMP-(\d+)/i);
-          if (match) currentSeq = parseInt(match[1], 10) + 1;
+      // Rename existing "UPH-Server" or "UPH Server" to "Se7en" in the Database
+      try {
+        const ServerModel = require("./models/Server");
+        const renameResult = await ServerModel.updateMany(
+          { name: { $in: ["UPH-Server", "UPH Server"] } },
+          { name: "Se7en" }
+        );
+        if (renameResult.modifiedCount > 0) {
+          console.log(`[Startup Migration] Renamed ${renameResult.modifiedCount} Server instances from UPH Server to Se7en.`);
         }
-
-        for (const emp of unnumberedEmployees) {
-          emp.employeeNumber = `EMP-${String(currentSeq).padStart(4, "0")}`;
-          await emp.save();
-          currentSeq++;
-        }
-        console.log(`[Startup Migration] Successfully assigned employee numbers up to EMP-${String(currentSeq - 1).padStart(4, "0")}`);
+      } catch (migErr) {
+        console.error("[Startup Migration] Error renaming UPH-Server:", migErr);
       }
-    } catch (empNumErr) {
-      console.error("[Startup Migration] Error backfilling employee numbers:", empNumErr);
-    }
 
-    // Start background reminders (Employee Document & Certification Expirations)
-    try {
-      const { checkEmployeeExpirations } = require("./jobs/employeeExpiryJob");
-      checkEmployeeExpirations().catch((err) => console.error("[Employee Expiry Job] Startup run failed:", err));
-      setInterval(() => {
-        checkEmployeeExpirations().catch((err) => console.error("[Employee Expiry Job] Interval run failed:", err));
-      }, 24 * 60 * 60 * 1000); // Run daily
-    } catch (err) {
-      console.error("[Employee Expiry Job] Init Error:", err.message);
-    }
+      try {
+        const { initializeComplianceTemplates } = require("./utils/complianceSeeder");
+        await initializeComplianceTemplates();
+      } catch (err) {
+        console.error("[Compliance Seeder Startup Error]:", err);
+      }
 
-    // Start background reminders (Annual Reports)
-    const { checkAnnualReportReminders } = require("./utils/reminders");
-    checkAnnualReportReminders(); // Run once on startup
-    setInterval(checkAnnualReportReminders, 24 * 60 * 60 * 1000); // Run every 24 hours
+      try {
+        const { initializeAlertRules } = require("./utils/alertRuleSeeder");
+        await initializeAlertRules();
+      } catch (err) {
+        console.error("[Alert Rule Seeder Startup Error]:", err);
+      }
 
-    // Start background reminders (Patent Expirations)
-    const { checkPatentExpirations } = require("./jobs/expiryJob");
-    checkPatentExpirations().catch((err) => console.error("[Expiry Job] Startup run failed:", err));
-    setInterval(() => {
-      checkPatentExpirations().catch((err) => console.error("[Expiry Job] Interval run failed:", err));
-    }, 24 * 60 * 60 * 1000); // Run every 24 hours
+      // Startup Backfill: Auto-assign sequential employeeNumber (EMP-0001...) to existing employees without one
+      try {
+        const EmployeeModel = require("./models/Employee");
+        const unnumberedEmployees = await EmployeeModel.find({
+          $or: [{ employeeNumber: { $exists: false } }, { employeeNumber: null }, { employeeNumber: "" }],
+        }).sort({ createdAt: 1, _id: 1 });
 
-    // Start background follow-up timers cron worker
-    const { processFollowUpTimers } = require("./jobs/followUpJob");
-    processFollowUpTimers().catch((err) => console.error("[Follow-Up Job] Startup run failed:", err));
-    setInterval(() => {
-      processFollowUpTimers().catch((err) => console.error("[Follow-Up Job] Interval run failed:", err));
-    }, 60 * 1000);
+        if (unnumberedEmployees.length > 0) {
+          console.log(`[Startup Migration] Assigning sequential employee numbers to ${unnumberedEmployees.length} existing employees...`);
+          let currentSeq = 1;
+          const highestEmp = await EmployeeModel.findOne({ employeeNumber: { $regex: /^EMP-\d+$/i } })
+            .sort({ employeeNumber: -1 })
+            .select("employeeNumber")
+            .lean();
+          if (highestEmp?.employeeNumber) {
+            const match = highestEmp.employeeNumber.match(/EMP-(\d+)/i);
+            if (match) currentSeq = parseInt(match[1], 10) + 1;
+          }
 
-    // Start background New Hire submissions cron worker
-    const { processNewHireSubmissions } = require("./jobs/newHireJob");
-    processNewHireSubmissions().catch((err) => console.error("[New Hire Job] Startup run failed:", err));
-    setInterval(() => {
-      processNewHireSubmissions().catch((err) => console.error("[New Hire Job] Interval run failed:", err));
-    }, 60 * 1000);
+          for (const emp of unnumberedEmployees) {
+            emp.employeeNumber = `EMP-${String(currentSeq).padStart(4, "0")}`;
+            await emp.save();
+            currentSeq++;
+          }
+          console.log(`[Startup Migration] Successfully assigned employee numbers up to EMP-${String(currentSeq - 1).padStart(4, "0")}`);
+        }
+      } catch (empNumErr) {
+        console.error("[Startup Migration] Error backfilling employee numbers:", empNumErr);
+      }
 
-    // Start Cost Manager alert worker (purchased-not-stored, certification deadlines)
-    const { runCostManagerChecks } = require("./jobs/costManagerJob");
-    runCostManagerChecks().catch((err) => console.error("[Cost Manager Job] Startup run failed:", err));
-    setInterval(() => {
-      runCostManagerChecks().catch((err) => console.error("[Cost Manager Job] Interval run failed:", err));
-    }, 6 * 60 * 60 * 1000);
+      // Seed default Holiday Immersive Themes if not present
+      try {
+        const { seedDefaultHolidayThemes } = require("./services/themeEngineService");
+        seedDefaultHolidayThemes({ performedBy: "server_boot" }).catch((err) =>
+          console.error("[Holiday Themes] Startup seed error:", err.message)
+        );
+      } catch (err) {
+        console.error("[Holiday Themes] Startup seed import error:", err.message);
+      }
+    }, 1000);
 
-    // Initialize announcement scheduler
-    const { runAllTasks: runAnnouncementScheduler } = require("./lib/announcementScheduler");
-    runAnnouncementScheduler().catch((err) => console.error("[Announcements] Startup scheduler error:", err));
-    // Run announcement scheduler every 5 minutes
-    setInterval(
-      () => {
-        runAnnouncementScheduler().catch((err) => console.error("[Announcements] Scheduler error:", err));
-      },
-      5 * 60 * 1000
-    );
-
-    // Ideas & Polls scheduler (activate scheduled + auto-close)
-    const { runPollScheduler } = require("./lib/pollScheduler");
-    runPollScheduler().catch((err) => console.error("[Polls] Startup scheduler error:", err));
-    setInterval(
-      () => {
-        runPollScheduler().catch((err) => console.error("[Polls] Scheduler error:", err));
-      },
-      5 * 60 * 1000
-    );
-    // Start background status expiry scheduler
+    // Start fast interval jobs immediately (minimal startup query), stagger heavy sweeps by 5s
     const { checkStatusExpiry } = require("./jobs/statusExpiryJob");
-    checkStatusExpiry().catch((err) => console.error("[Status Expiry] Startup check error:", err));
-    // Run status expiry check every 30 seconds
+    setTimeout(() => {
+      checkStatusExpiry().catch((err) => console.error("[Status Expiry] Startup check error:", err));
+    }, 2000);
     setInterval(
       () => {
         checkStatusExpiry().catch((err) => console.error("[Status Expiry] Interval check error:", err));
@@ -843,12 +805,6 @@ connectDb()
       30 * 1000
     );
 
-    // Start Website Monitor cron job
-    const { startWebsiteMonitor } = require("./jobs/websiteMonitor");
-    startWebsiteMonitor();
-
-    // Start WIP idle sweep + heartbeat rollup (every 60s).
-    // Also probes transaction support once and warns loudly on a standalone.
     const { startWipIdleMonitor } = require("./jobs/wipIdleMonitor");
     startWipIdleMonitor();
     require("./lib/withTransaction")
@@ -856,23 +812,72 @@ connectDb()
       .then((ok) => console.log(`[WIP] transactions ${ok ? "supported (replica set)" : "UNAVAILABLE (standalone)"}`))
       .catch(() => {});
 
-    // Start background EOD Miss check job
-    const eodMissCheckJob = require("./jobs/eodMissCheckJob");
-    eodMissCheckJob.run().catch((err) => console.error("[EOD Miss Job] Startup run failed:", err));
-    setInterval(() => {
-      eodMissCheckJob.run().catch((err) => console.error("[EOD Miss Job] Interval run failed:", err));
-    }, 15 * 60 * 1000); // Check every 15 minutes
+    setTimeout(() => {
+      try {
+        const { checkEmployeeExpirations } = require("./jobs/employeeExpiryJob");
+        checkEmployeeExpirations().catch((err) => console.error("[Employee Expiry Job] Startup run failed:", err));
+        setInterval(() => {
+          checkEmployeeExpirations().catch((err) => console.error("[Employee Expiry Job] Interval run failed:", err));
+        }, 24 * 60 * 60 * 1000);
+      } catch (err) {
+        console.error("[Employee Expiry Job] Init Error:", err.message);
+      }
 
-    // Seed default Holiday Immersive Themes if not present
-    const { seedDefaultHolidayThemes } = require("./services/themeEngineService");
-    seedDefaultHolidayThemes({ performedBy: "server_boot" }).catch((err) =>
-      console.error("[Holiday Themes] Startup seed error:", err.message)
-    );
-    
-    httpServer.listen(port, () => {
-      console.log(`Backend listening on http://localhost:${port}`);
-      console.log(`WebSocket server ready`);
-    });
+      const { checkAnnualReportReminders } = require("./utils/reminders");
+      checkAnnualReportReminders();
+      setInterval(checkAnnualReportReminders, 24 * 60 * 60 * 1000);
+
+      const { checkPatentExpirations } = require("./jobs/expiryJob");
+      checkPatentExpirations().catch((err) => console.error("[Expiry Job] Startup run failed:", err));
+      setInterval(() => {
+        checkPatentExpirations().catch((err) => console.error("[Expiry Job] Interval run failed:", err));
+      }, 24 * 60 * 60 * 1000);
+
+      const { processFollowUpTimers } = require("./jobs/followUpJob");
+      processFollowUpTimers().catch((err) => console.error("[Follow-Up Job] Startup run failed:", err));
+      setInterval(() => {
+        processFollowUpTimers().catch((err) => console.error("[Follow-Up Job] Interval run failed:", err));
+      }, 60 * 1000);
+
+      const { processNewHireSubmissions } = require("./jobs/newHireJob");
+      processNewHireSubmissions().catch((err) => console.error("[New Hire Job] Startup run failed:", err));
+      setInterval(() => {
+        processNewHireSubmissions().catch((err) => console.error("[New Hire Job] Interval run failed:", err));
+      }, 60 * 1000);
+
+      const { runCostManagerChecks } = require("./jobs/costManagerJob");
+      runCostManagerChecks().catch((err) => console.error("[Cost Manager Job] Startup run failed:", err));
+      setInterval(() => {
+        runCostManagerChecks().catch((err) => console.error("[Cost Manager Job] Interval run failed:", err));
+      }, 6 * 60 * 60 * 1000);
+
+      const { runAllTasks: runAnnouncementScheduler } = require("./lib/announcementScheduler");
+      runAnnouncementScheduler().catch((err) => console.error("[Announcements] Startup scheduler error:", err));
+      setInterval(
+        () => {
+          runAnnouncementScheduler().catch((err) => console.error("[Announcements] Scheduler error:", err));
+        },
+        5 * 60 * 1000
+      );
+
+      const { runPollScheduler } = require("./lib/pollScheduler");
+      runPollScheduler().catch((err) => console.error("[Polls] Startup scheduler error:", err));
+      setInterval(
+        () => {
+          runPollScheduler().catch((err) => console.error("[Polls] Scheduler error:", err));
+        },
+        5 * 60 * 1000
+      );
+
+      const { startWebsiteMonitor } = require("./jobs/websiteMonitor");
+      startWebsiteMonitor();
+
+      const eodMissCheckJob = require("./jobs/eodMissCheckJob");
+      eodMissCheckJob.run().catch((err) => console.error("[EOD Miss Job] Startup run failed:", err));
+      setInterval(() => {
+        eodMissCheckJob.run().catch((err) => console.error("[EOD Miss Job] Interval run failed:", err));
+      }, 15 * 60 * 1000);
+    }, 5000);
   })
   .catch((err) => {
     

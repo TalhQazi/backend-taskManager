@@ -340,6 +340,9 @@ router.post("/", requireAuth, async (req, res, next) => {
       });
     }
 
+    void cacheDel("projects:*");
+    void cacheDel("tasks:list:*");
+
     return res.status(201).json({
       item: {
         ...withId(createdProject.toObject()),
@@ -396,25 +399,6 @@ router.get("/", requireAuth, async (req, res, next) => {
     }
 
     const expenseStatusFilter = String(req.query.expenseStatus || "all").toLowerCase().trim();
-    const projectExpenseMap = await getProjectExpenseStatusMap();
-    if (expenseStatusFilter && expenseStatusFilter !== "all") {
-      if (expenseStatusFilter === "none") {
-        const idsWithSheet = Array.from(projectExpenseMap.keys())
-          .filter((id) => mongoose.isValidObjectId(id))
-          .map((id) => new mongoose.Types.ObjectId(id));
-        if (idsWithSheet.length > 0) {
-          matchStages.push({ $match: { _id: { $nin: idsWithSheet } } });
-        }
-      } else {
-        const matchingIds = [];
-        for (const [pid, entry] of projectExpenseMap.entries()) {
-          if (matchesExpenseStatusFilter(entry, expenseStatusFilter) && mongoose.isValidObjectId(pid)) {
-            matchingIds.push(new mongoose.Types.ObjectId(pid));
-          }
-        }
-        matchStages.push({ $match: { _id: { $in: matchingIds } } });
-      }
-    }
 
     const shapeStages = [
       {
@@ -592,32 +576,58 @@ router.get("/", requireAuth, async (req, res, next) => {
       },
     ];
 
-    const pipeline = [
-      ...matchStages,
-      { $sort: { name: 1 } },
-      {
-        $facet: {
-          items: [{ $skip: skip }, { $limit: limit }, ...shapeStages],
-          total: [{ $count: "count" }],
+    const projectCacheKey = `projects:list:${role || "all"}:p${page}:l${limit}:s${searchQ}:c${categoryFilter}:ex${expenseStatusFilter}`;
+    const paginatedPayload = await cacheWrap(projectCacheKey, async () => {
+      const projectExpenseMap = await getProjectExpenseStatusMap();
+      const scopedMatchStages = [...matchStages];
+      if (expenseStatusFilter && expenseStatusFilter !== "all") {
+        if (expenseStatusFilter === "none") {
+          const idsWithSheet = Array.from(projectExpenseMap.keys())
+            .filter((id) => mongoose.isValidObjectId(id))
+            .map((id) => new mongoose.Types.ObjectId(id));
+          if (idsWithSheet.length > 0) {
+            scopedMatchStages.push({ $match: { _id: { $nin: idsWithSheet } } });
+          }
+        } else {
+          const matchingIds = [];
+          for (const [pid, entry] of projectExpenseMap.entries()) {
+            if (matchesExpenseStatusFilter(entry, expenseStatusFilter) && mongoose.isValidObjectId(pid)) {
+              matchingIds.push(new mongoose.Types.ObjectId(pid));
+            }
+          }
+          scopedMatchStages.push({ $match: { _id: { $in: matchingIds } } });
+        }
+      }
+
+      const pipeline = [
+        ...scopedMatchStages,
+        { $sort: { name: 1 } },
+        {
+          $facet: {
+            items: [{ $skip: skip }, { $limit: limit }, ...shapeStages],
+            total: [{ $count: "count" }],
+          },
         },
-      },
-    ];
+      ];
 
-    const [result] = await Project.aggregate(pipeline);
-    const rawItems = result?.items || [];
+      const [result] = await Project.aggregate(pipeline);
+      const rawItems = result?.items || [];
+      const items = rawItems.map((p) => {
+        const exp = projectExpenseMap.get(String(p.id || p._id || ""));
+        return {
+          ...p,
+          expenseSheetStatus: exp?.status || "none",
+          expenseSheetName: exp?.sheetName || "",
+        };
+      });
+      const total = result?.total?.[0]?.count || 0;
+      return paginatedResponse(items, total, page, limit);
+    }, 20);
+
     const activeSet = await getActiveMemberTokenSet();
-    const cleanedItems = stripInactiveAssigneesForDocs(rawItems, activeSet, Project);
-    const items = cleanedItems.map((p) => {
-      const exp = projectExpenseMap.get(String(p.id || p._id || ""));
-      return {
-        ...p,
-        expenseSheetStatus: exp?.status || "none",
-        expenseSheetName: exp?.sheetName || "",
-      };
-    });
-    const total = result?.total?.[0]?.count || 0;
+    const cleanedItems = stripInactiveAssigneesForDocs(paginatedPayload?.items || [], activeSet, Project);
 
-    return res.json(paginatedResponse(items, total, page, limit));
+    return res.json({ ...paginatedPayload, items: cleanedItems });
   } catch (err) {
     return next(err);
   }
@@ -1489,6 +1499,9 @@ router.post("/:id/comments", requireAuth, async (req, res, next) => {
     if (global.io) {
       global.io.to(`project-${project._id}`).emit("new-project-comment", commentData);
     }
+
+    void cacheDel("projects:*");
+    void cacheDel("tasks:list:*");
 
     return res.status(201).json({ item: commentData });
   } catch (err) {

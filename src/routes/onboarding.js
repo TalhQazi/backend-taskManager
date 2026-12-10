@@ -4,10 +4,22 @@ const Employee = require("../models/Employee");
 const NewHireReport = require("../models/NewHireReport");
 const ClearHireProfile = require("../models/ClearHireProfile");
 const Company = require("../models/Company");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuth, requireRole, invalidateClearHireCache } = require("../middleware/auth");
 const { createNotification } = require("../utils/notifications");
 
 const router = express.Router();
+
+router.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      if (res.statusCode < 400 && req.user) {
+        const uid = req.user.sub || req.user.id || req.user._id;
+        if (uid) void invalidateClearHireCache(uid);
+      }
+    });
+  }
+  next();
+});
 
 // Helper function to get employee context
 async function requireEmployeeSelf(req, res) {
@@ -20,7 +32,7 @@ async function requireEmployeeSelf(req, res) {
 
     if (!employee && (username || name)) {
       const candidates = [username, name].filter(Boolean);
-      const regexes = candidates.map((c) => new RegExp(`^${String(c).replace(/[.*+?^${}()|[\]\\]/g, "\$&")}$`, "i"));
+      const regexes = candidates.map((c) => new RegExp(`^${String(c).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"));
       employee = await Employee.findOne({
         $or: [{ email: { $in: regexes } }, { name: { $in: regexes } }],
       });
@@ -828,6 +840,7 @@ router.put("/admin/:id/approve", requireAuth, requireRole(["super-admin", "admin
     };
 
     await onboarding.save();
+    void invalidateClearHireCache(onboarding.userId);
 
     // Auto-approve ClearHire background check profile if it exists
     try {
@@ -972,6 +985,7 @@ router.put("/admin/:id/reject", requireAuth, requireRole(["super-admin", "admin"
     };
 
     await onboarding.save();
+    void invalidateClearHireCache(onboarding.userId);
 
     // Notify employee
     await createNotification({

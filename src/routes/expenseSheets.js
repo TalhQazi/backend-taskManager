@@ -3,8 +3,22 @@ const mongoose = require("mongoose");
 const ExpenseSheet = require("../models/ExpenseSheet");
 const ExpenseItem = require("../models/ExpenseItem");
 const { requireAuth } = require("../middleware/auth");
+const { invalidateExpenseStatusCache } = require("../lib/expenseStatusHelper");
+const { cacheDel } = require("../lib/cache");
 
 const router = express.Router();
+
+router.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      if (res.statusCode < 400) {
+        invalidateExpenseStatusCache();
+        void cacheDel("projects:*");
+      }
+    });
+  }
+  next();
+});
 
 // Get expense sheets by Project ID
 router.get("/:projectId", requireAuth, async (req, res, next) => {

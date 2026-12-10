@@ -94,6 +94,9 @@ const MessageSchema = new mongoose.Schema(
 
 // Compound indexes for optimal performance
 MessageSchema.index({ recipient: 1, status: 1 });
+MessageSchema.index({ type: 1, recipient: 1, status: 1 });
+MessageSchema.index({ type: 1, sender: 1, timestamp: -1 });
+MessageSchema.index({ type: 1, recipient: 1, timestamp: -1 });
 MessageSchema.index({ groupId: 1, createdAt: -1 });
 MessageSchema.index({ parentMessageId: 1, createdAt: 1 });
 MessageSchema.index({ type: 1, updatedAt: -1 });

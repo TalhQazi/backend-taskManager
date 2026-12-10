@@ -8,6 +8,7 @@ const Patent = require("../models/Patent");
 const Website = require("../models/Website");
 const Project = require("../models/Project");
 const { requireAuth } = require("../middleware/auth");
+const { cacheWrap } = require("../lib/cache");
 
 const router = express.Router();
 
@@ -118,79 +119,84 @@ router.get("/summary", requireAuth, async (req, res, next) => {
       },
     ];
 
-    const [
-      taskCountsRows,
-      employeeTotal,
-      entriesToday,
-      vehicleTotal,
-      patentFiled,
-      patentPending,
-      websiteActive,
-      websiteFuture,
-      projectTotal,
-      openBugReports,
-      companyTotal
-    ] = await Promise.all([
-      Task.aggregate(taskCountsPipeline),
-      Employee.countDocuments({ status: "active" }),
-      // Projection only — the four fields the reducers below actually read.
-      TimeEntry.find({ date: { $gte: start, $lte: end } })
-        .select("status clockOut totalHours employee")
-        .lean(),
-      Vehicle.countDocuments(),
-      Patent.countDocuments({ patentType: "filed" }),
-      Patent.countDocuments({ patentType: "pending" }),
-      Website.countDocuments({ websiteType: "active" }),
-      Website.countDocuments({ websiteType: "future" }),
-      Project.countDocuments(projectFilter),
-      require("../models/BugReport").countDocuments({ status: { $nin: ["CLOSED_VERIFIED", "CLOSED_ADMIN_OVERRIDE", "closed", "CLOSED"] } }),
-      require("../models/Company").countDocuments({ status: "active" })
-    ]);
+    const summaryCacheKey = `dashboard:summary:${role || "all"}:${start.toISOString().slice(0, 10)}`;
+    const payload = await cacheWrap(summaryCacheKey, async () => {
+      const [
+        taskCountsRows,
+        employeeTotal,
+        entriesToday,
+        vehicleTotal,
+        patentFiled,
+        patentPending,
+        websiteActive,
+        websiteFuture,
+        projectTotal,
+        openBugReports,
+        companyTotal
+      ] = await Promise.all([
+        Task.aggregate(taskCountsPipeline),
+        Employee.countDocuments({ status: "active" }),
+        // Projection only — the four fields the reducers below actually read.
+        TimeEntry.find({ date: { $gte: start, $lte: end } })
+          .select("status clockOut totalHours employee")
+          .lean(),
+        Vehicle.countDocuments(),
+        Patent.countDocuments({ patentType: "filed" }),
+        Patent.countDocuments({ patentType: "pending" }),
+        Website.countDocuments({ websiteType: "active" }),
+        Website.countDocuments({ websiteType: "future" }),
+        Project.countDocuments(projectFilter),
+        require("../models/BugReport").countDocuments({ status: { $nin: ["CLOSED_VERIFIED", "CLOSED_ADMIN_OVERRIDE", "closed", "CLOSED"] } }),
+        require("../models/Company").countDocuments({ status: "active" })
+      ]);
 
-    const taskCounts = taskCountsRows[0] || {
-      activeTasks: 0,
-      dueToday: 0,
-      overdueTasks: 0,
-      pendingBugTasks: 0,
-    };
+      const taskCounts = taskCountsRows[0] || {
+        activeTasks: 0,
+        dueToday: 0,
+        overdueTasks: 0,
+        pendingBugTasks: 0,
+      };
 
-    const { activeTasks, dueToday, overdueTasks } = taskCounts;
-    const pendingBugs = taskCounts.pendingBugTasks + openBugReports;
+      const { activeTasks, dueToday, overdueTasks } = taskCounts;
+      const pendingBugs = taskCounts.pendingBugTasks + openBugReports;
 
-    const employeesWorkingSet = new Set(
-      entriesToday
-        .filter((e) => {
-          const status = String(e?.status || "").toLowerCase();
-          const clockOut = String(e?.clockOut || "").trim();
-          return status === "incomplete" || clockOut === "";
-        })
-        .map((e) => String(e?.employee || "Unknown"))
-    );
+      const employeesWorkingSet = new Set(
+        entriesToday
+          .filter((e) => {
+            const status = String(e?.status || "").toLowerCase();
+            const clockOut = String(e?.clockOut || "").trim();
+            return status === "incomplete" || clockOut === "";
+          })
+          .map((e) => String(e?.employee || "Unknown"))
+      );
 
-    const employeesWorking = employeesWorkingSet.size;
+      const employeesWorking = employeesWorkingSet.size;
 
-    const hoursLoggedTodayRaw = entriesToday.reduce((acc, e) => acc + (Number(e?.totalHours) || 0), 0);
-    const hoursLoggedToday = Number(hoursLoggedTodayRaw.toFixed(1));
+      const hoursLoggedTodayRaw = entriesToday.reduce((acc, e) => acc + (Number(e?.totalHours) || 0), 0);
+      const hoursLoggedToday = Number(hoursLoggedTodayRaw.toFixed(1));
 
-    const avgHoursPerEmployee = employeesWorking > 0 ? Number((hoursLoggedToday / employeesWorking).toFixed(1)) : 0;
+      const avgHoursPerEmployee = employeesWorking > 0 ? Number((hoursLoggedToday / employeesWorking).toFixed(1)) : 0;
 
-    res.json({
-      activeTasks,
-      dueToday,
-      overdueTasks,
-      employeesWorking,
-      employeeTotal,
-      hoursLoggedToday,
-      avgHoursPerEmployee,
-      vehicleTotal,
-      patentFiled,
-      patentPending,
-      websiteActive,
-      websiteFuture,
-      projectTotal,
-      pendingBugs,
-      companyTotal,
-    });
+      return {
+        activeTasks,
+        dueToday,
+        overdueTasks,
+        employeesWorking,
+        employeeTotal,
+        hoursLoggedToday,
+        avgHoursPerEmployee,
+        vehicleTotal,
+        patentFiled,
+        patentPending,
+        websiteActive,
+        websiteFuture,
+        projectTotal,
+        pendingBugs,
+        companyTotal,
+      };
+    }, 15);
+
+    res.json(payload);
   } catch (err) {
     next(err);
   }

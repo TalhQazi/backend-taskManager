@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const ClearHireProfile = require("../models/ClearHireProfile");
+const { cacheGet, cacheSet, cacheDel } = require("../lib/cache");
 
 function requireAuth(req, res, next) {
   const header = req.headers.authorization || "";
@@ -58,7 +59,18 @@ const CLEARHIRE_MESSAGES = {
  *
  * @returns {Promise<{allow: boolean, code?: string, message?: string, clearHireStatus?: string}>}
  */
+async function invalidateClearHireCache(userId) {
+  if (!userId) return;
+  await cacheDel(`auth:clearhire:${String(userId)}`);
+}
+
 async function resolveClearHireGate(userId) {
+  const key = `auth:clearhire:${String(userId)}`;
+  const cached = await cacheGet(key);
+  if (cached !== null) {
+    return cached;
+  }
+
   const Employee = require("../models/Employee");
   const Onboarding = require("../models/Onboarding");
 
@@ -68,41 +80,34 @@ async function resolveClearHireGate(userId) {
     ClearHireProfile.findOne({ userId }).select("status").lean(),
   ]);
 
-  // Fail-open on errors so database transient issues never lock users out
+  // Fail-open on errors without caching so transient DB issues never stick
   if (empRes.status === "rejected" || onbRes.status === "rejected" || profileRes.status === "rejected") {
     return { allow: true };
   }
 
+  let decision = { allow: true };
   const emp = empRes.value;
   if (emp && (emp.onboardingRequired === false || emp.status === "active")) {
-    return { allow: true };
+    decision = { allow: true };
+  } else {
+    const onb = onbRes.value;
+    if (onb && onb.overallStatus === "approved") {
+      decision = { allow: true };
+    } else {
+      const profile = profileRes.value;
+      if (profile && profile.status === "RED") {
+        decision = {
+          allow: false,
+          code: "CLEARHIRE_RED",
+          clearHireStatus: "RED",
+          message: CLEARHIRE_MESSAGES.RED || "Access denied.",
+        };
+      }
+    }
   }
 
-  const onb = onbRes.value;
-  if (onb && onb.overallStatus === "approved") {
-    return { allow: true };
-  }
-
-  const profile = profileRes.value;
-  if (!profile) {
-    // If no background check is registered and employee is not blocked, allow access
-    return { allow: true };
-  }
-
-  if (profile.status === "GREEN") {
-    return { allow: true };
-  }
-
-  if (profile.status === "RED") {
-    return {
-      allow: false,
-      code: "CLEARHIRE_RED",
-      clearHireStatus: "RED",
-      message: CLEARHIRE_MESSAGES.RED || "Access denied.",
-    };
-  }
-
-  return { allow: true };
+  await cacheSet(key, decision, 30);
+  return decision;
 }
 
 /**
@@ -146,4 +151,4 @@ function requireClearHire(req, res, next) {
   return run();
 }
 
-module.exports = { requireAuth, requireRole, requireClearHire };
+module.exports = { requireAuth, requireRole, requireClearHire, invalidateClearHireCache };

@@ -169,7 +169,7 @@ router.get("/unread-count", requireAuth, async (req, res, next) => {
     };
 
     if (role !== "super-admin") {
-      const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\$&");
+      const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       // Include both email-based username AND display name so employees can find
       // notifications stored with their display name (from task.assignees).
       let candidates = [role, currentUser, currentName].filter(Boolean);
@@ -187,8 +187,12 @@ router.get("/unread-count", requireAuth, async (req, res, next) => {
       });
     }
 
-    const count = await Message.countDocuments(query);
-    return res.json({ count });
+    const unreadCacheKey = `messages:unread:${role}:${currentUser}`;
+    const payload = await cacheWrap(unreadCacheKey, async () => {
+      const count = await Message.countDocuments(query);
+      return { count };
+    }, 10);
+    return res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -235,7 +239,7 @@ router.get("/", requireAuth, async (req, res, next) => {
         if (role === "super-admin") {
           // super-admin sees all broadcast notifications
         } else {
-          const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\$&");
+          const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
           // Include both email-username AND display name. Employees have username=email
           // but task.assignees stores display names, so both must be searchable.
@@ -263,21 +267,23 @@ router.get("/", requireAuth, async (req, res, next) => {
     }
 
     const cacheKey = `messages:list:${user || 'all'}:${sender || 'any'}:${recipient || 'any'}:${type || 'any'}:p${page}:l${limit}:${req.user?.sub || ''}`;
-    
-    const [items, total] = await Promise.all([
-      Message.find(query).sort({ timestamp: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
-      Message.countDocuments(query),
-    ]);
-
     const currentUser = String(req.user?.username || req.user?.name || "").trim();
-    const enriched = items.map((x) => {
-      const doc = withId(decryptOut(x));
-      const readByList = Array.isArray(x.readBy) ? x.readBy : [];
-      const isReadByMe = currentUser && readByList.includes(currentUser);
-      return { ...doc, status: isReadByMe ? "read" : "sent" };
-    });
 
-    const result = paginatedResponse(enriched, total, page, limit);
+    const result = await cacheWrap(cacheKey, async () => {
+      const [items, total] = await Promise.all([
+        Message.find(query).sort({ timestamp: -1, createdAt: -1 }).skip(skip).limit(limit).lean(),
+        Message.countDocuments(query),
+      ]);
+
+      const enriched = items.map((x) => {
+        const doc = withId(decryptOut(x));
+        const readByList = Array.isArray(x.readBy) ? x.readBy : [];
+        const isReadByMe = currentUser && readByList.includes(currentUser);
+        return { ...doc, status: isReadByMe ? "read" : "sent" };
+      });
+
+      return paginatedResponse(enriched, total, page, limit);
+    }, 10);
 
     res.json(result);
   } catch (err) {
@@ -308,102 +314,126 @@ router.get("/conversation/:user1/:user2", requireAuth, async (req, res, next) =>
 router.get("/conversations/:user", requireAuth, async (req, res, next) => {
   try {
     const { user } = req.params;
+    const convCacheKey = `messages:conv:${user}`;
 
-    // Get all direct messages where user is sender or recipient
-    const messages = await Message.find({
-      type: "direct",
-      $or: [
-        { sender: user },
-        { recipient: user }
-      ]
-    }).sort({ timestamp: -1 }).lean();
-
-    // Get all employees for reference
-    const employees = await Employee.find().lean();
-
-    // Resolve profile picture URLs from Settings keyed by Employee._id
-    const empIds = employees.map((e) => String(e._id));
-    const settingsList = empIds.length
-      ? await Settings.find({ userId: { $in: empIds } })
-          .select("userId avatarUrl avatarDataUrl")
-          .lean()
-      : [];
-    const idToAvatar = new Map(
-      settingsList.map((s) => [String(s.userId), String(s.avatarDataUrl || s.avatarUrl || "").trim()])
-    );
-
-    // Group by conversation partner
-    const conversationMap = new Map();
-
-    // Initialize with all active employees
-    employees.forEach((emp) => {
-      if (emp.name !== user) {
-        const avatarUrl = idToAvatar.get(String(emp._id)) || "";
-        conversationMap.set(emp.name, {
-          employee: {
-            id: String(emp._id),
-            name: emp.name,
-            email: emp.email,
-            department: emp.department || "",
-            status: emp.status || "active",
-            initials: emp.initials || emp.name.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase(),
-            avatarUrl: avatarUrl || undefined,
-            current_status: emp.current_status || "AVAILABLE",
-            lunch_start_time: emp.lunch_start_time || null,
-            lunch_expected_end: emp.lunch_expected_end || null,
-            break_start_time: emp.break_start_time || null
+    const payload = await cacheWrap(convCacheKey, async () => {
+      // Aggregate latest direct message + unread count per partner instead of loading
+      // all direct messages across all conversations into Node memory.
+      const [convAgg, employees] = await Promise.all([
+        Message.aggregate([
+          {
+            $match: {
+              type: "direct",
+              isDeleted: { $ne: true },
+              $or: [{ sender: user }, { recipient: user }],
+            },
           },
-          lastMessage: null,
-          unreadCount: 0
-        });
-      }
-    });
-
-    // Process messages
-    messages.forEach((msg) => {
-      const isSentByUser = msg.sender === user;
-      const otherPerson = isSentByUser ? msg.recipient : msg.sender;
-
-      if (!conversationMap.has(otherPerson)) {
-        // Create entry for unknown person (not in employees list)
-        conversationMap.set(otherPerson, {
-          employee: {
-            id: otherPerson,
-            name: otherPerson,
-            email: "",
-            department: "",
-            status: "active",
-            initials: otherPerson.split(" ").map(n => n[0]).slice(0, 2).join("").toUpperCase()
+          { $sort: { timestamp: -1, _id: -1 } },
+          {
+            $project: {
+              partner: {
+                $cond: [{ $eq: ["$sender", user] }, "$recipient", "$sender"],
+              },
+              isUnreadForUser: {
+                $cond: [
+                  {
+                    $and: [
+                      { $ne: ["$sender", user] },
+                      { $ne: ["$status", "read"] },
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+              doc: "$$ROOT",
+            },
           },
-          lastMessage: null,
-          unreadCount: 0
-        });
-      }
+          {
+            $group: {
+              _id: "$partner",
+              lastMessage: { $first: "$doc" },
+              unreadCount: { $sum: "$isUnreadForUser" },
+            },
+          },
+        ]),
+        Employee.find({ status: { $ne: "inactive" } })
+          .select("_id name email department status initials current_status lunch_start_time lunch_expected_end break_start_time")
+          .lean(),
+      ]);
 
-      const conv = conversationMap.get(otherPerson);
+      const empIds = employees.map((e) => String(e._id));
+      const settingsList = empIds.length
+        ? await Settings.find({ userId: { $in: empIds } })
+            .select("userId avatarUrl avatarDataUrl")
+            .lean()
+        : [];
+      const idToAvatar = new Map(
+        settingsList.map((s) => [String(s.userId), String(s.avatarDataUrl || s.avatarUrl || "").trim()])
+      );
 
-      // Update last message if this is newer
-      if (!conv.lastMessage || new Date(msg.timestamp) > new Date(conv.lastMessage.timestamp)) {
-        conv.lastMessage = withId(decryptOut(msg));
-      }
+      const conversationMap = new Map();
 
-      // Count unread messages (not sent by user and not read)
-      if (!isSentByUser && msg.status !== "read") {
-        conv.unreadCount++;
-      }
-    });
-
-    // Convert to array and sort by last message time
-    const conversations = Array.from(conversationMap.values())
-      .filter((conv) => conv.lastMessage !== null || conv.employee.status === "active")
-      .sort((a, b) => {
-        if (!a.lastMessage && !b.lastMessage) return 0;
-        if (!a.lastMessage) return 1;
-        if (!b.lastMessage) return -1;
-        return new Date(b.lastMessage.timestamp) - new Date(a.lastMessage.timestamp);
+      employees.forEach((emp) => {
+        if (emp.name !== user) {
+          const avatarUrl = idToAvatar.get(String(emp._id)) || "";
+          conversationMap.set(emp.name, {
+            employee: {
+              id: String(emp._id),
+              name: emp.name,
+              email: emp.email,
+              department: emp.department || "",
+              status: emp.status || "active",
+              initials: emp.initials || emp.name.split(" ").map((n) => n[0]).slice(0, 2).join("").toUpperCase(),
+              avatarUrl: avatarUrl || undefined,
+              current_status: emp.current_status || "AVAILABLE",
+              lunch_start_time: emp.lunch_start_time || null,
+              lunch_expected_end: emp.lunch_expected_end || null,
+              break_start_time: emp.break_start_time || null,
+            },
+            lastMessage: null,
+            unreadCount: 0,
+          });
+        }
       });
 
-    res.json({ items: conversations });
+      convAgg.forEach((entry) => {
+        const otherPerson = entry._id;
+        if (!otherPerson) return;
+
+        if (!conversationMap.has(otherPerson)) {
+          conversationMap.set(otherPerson, {
+            employee: {
+              id: otherPerson,
+              name: otherPerson,
+              email: "",
+              department: "",
+              status: "active",
+              initials: otherPerson.split(" ").map((n) => n[0]).slice(0, 2).join("").toUpperCase(),
+            },
+            lastMessage: null,
+            unreadCount: 0,
+          });
+        }
+
+        const conv = conversationMap.get(otherPerson);
+        conv.lastMessage = entry.lastMessage ? withId(decryptOut(entry.lastMessage)) : null;
+        conv.unreadCount = Number(entry.unreadCount || 0);
+      });
+
+      const conversations = Array.from(conversationMap.values())
+        .filter((conv) => conv.lastMessage !== null || conv.employee.status === "active")
+        .sort((a, b) => {
+          if (!a.lastMessage && !b.lastMessage) return 0;
+          if (!a.lastMessage) return 1;
+          if (!b.lastMessage) return -1;
+          return new Date(b.lastMessage.timestamp) - new Date(a.lastMessage.timestamp);
+        });
+
+      return { items: conversations };
+    }, 15);
+
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -435,7 +465,7 @@ router.post("/mark-read", requireAuth, async (req, res, next) => {
     );
 
     // Invalidate message caches
-    await cacheDel("messages:list:*").catch(() => {});
+    await cacheDel("messages:*").catch(() => {});
 
     res.json({ success: true, message: "Messages marked as read" });
   } catch (err) {
@@ -549,7 +579,7 @@ router.post("/", requireAuth, async (req, res, next) => {
         activityType: "message_create",
         metadata: { recipient: parsed.data.recipient, type: parsed.data.type },
       }),
-      cacheDel("messages:list:*"),
+      cacheDel("messages:*"),
       // In-app notification (targets sender + recipient only, private to them)
       ...(recipients.length > 0 ? [createNotification({
         actor: parsed.data.sender,
@@ -636,7 +666,7 @@ router.post("/:id/mark-read", requireAuth, async (req, res, next) => {
     });
 
     // Invalidate message caches
-    await cacheDel("messages:list:*").catch(() => {});
+    await cacheDel("messages:*").catch(() => {});
 
     return res.json({ success: true });
   } catch (err) {
@@ -690,7 +720,7 @@ router.post("/mark-all-read", requireAuth, async (req, res, next) => {
     );
 
     // Invalidate message caches
-    await cacheDel("messages:list:*").catch(() => {});
+    await cacheDel("messages:*").catch(() => {});
 
     return res.json({ success: true });
   } catch (err) {
@@ -721,6 +751,7 @@ router.put("/:id", requireAuth, async (req, res, next) => {
     const updated = await Message.findByIdAndUpdate(req.params.id, patch, { new: true }).lean();
     if (!updated) return res.status(404).json({ error: { message: "Message not found" } });
 
+    await cacheDel("messages:*").catch(() => {});
     res.json({ item: withId(decryptOut(updated)) });
   } catch (err) {
     next(err);

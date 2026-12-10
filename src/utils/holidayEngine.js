@@ -3,6 +3,7 @@ const Employee = require("../models/Employee");
 const Location = require("../models/Location");
 const Holiday = require("../models/Holiday");
 const SystemSettings = require("../models/SystemSettings");
+const { cacheWrap } = require("../lib/cache");
 
 // Dictionary of precise Lunar Holiday Dates (2024-2030)
 // Format: { year: { holidayKey: { start: "MM-DD", end: "MM-DD" } } }
@@ -429,93 +430,97 @@ const translations = {
 // Main Resolver: Resolves what holiday matches the user at this exact time, respecting hierarchy, sensitivity config, and overlaps
 async function getResolvedHolidayTheme(userId) {
   try {
-    const sysSettings = await SystemSettings.findOne({ key: "global" }).lean();
-    const scheConfig = sysSettings?.scheConfig || {
-      enableReligiousHolidays: true,
-      switchNeutralSeasonal: false,
-      forceCompanyUnifiedTheme: "",
-    };
+    const cacheKey = `holiday:resolved:${String(userId || "anon")}:${new Date().toISOString().slice(0, 10)}`;
+    return await cacheWrap(cacheKey, async () => {
+      const [sysSettings, settings, holidays] = await Promise.all([
+        cacheWrap("holiday:sysSettings:global", () => SystemSettings.findOne({ key: "global" }).select("scheConfig").lean(), 300),
+        userId ? Settings.findOne({ userId }).select("language countryCode").lean() : null,
+        cacheWrap("holiday:activeList", () => Holiday.find({ is_active: true }).lean(), 300),
+      ]);
+      const scheConfig = sysSettings?.scheConfig || {
+        enableReligiousHolidays: true,
+        switchNeutralSeasonal: false,
+        forceCompanyUnifiedTheme: "",
+      };
 
-    // Admin Override Tier 1: Force company-wide unified theme
-    if (scheConfig.forceCompanyUnifiedTheme) {
-      const forcedH = await Holiday.findOne({ name: scheConfig.forceCompanyUnifiedTheme, is_active: true }).lean();
-      if (forcedH) {
-        return await compileThemeObject(forcedH, userId);
-      }
-    }
-
-    // Resolve user profile properties
-    const userCountry = await resolveUserCountryCode(userId);
-    const settings = await Settings.findOne({ userId }).lean();
-    const userLang = settings?.language || "en";
-
-    // Fetch active holidays from database
-    const holidays = await Holiday.find({ is_active: true }).lean();
-    const currentDate = new Date();
-    const currentYear = currentDate.getFullYear();
-
-    const candidateMatches = [];
-
-    for (const h of holidays) {
-      // Sensitivity filters
-      if (h.religion_category === "religious" && !scheConfig.enableReligiousHolidays) {
-        continue; // Religious holidays disabled by admin
-      }
-
-      // Calculate start/end date ranges
-      const { start, end } = getHolidayDateRange(h, currentYear);
-
-      // Check date range overlap
-      if (currentDate >= start && currentDate <= end) {
-        // Validate user localization matching criteria
-        const isGlobal = h.country_code === "global" || !h.country_code;
-        const isUserCountryMatch = h.country_code && h.country_code.toUpperCase() === userCountry;
-
-        if (isUserCountryMatch || isGlobal) {
-          candidateMatches.push({
-            holiday: h,
-            isExactCountryMatch: isUserCountryMatch,
-            weight: isUserCountryMatch ? 10 : 1, // Prioritize Region/Country match
-          });
+      // Admin Override Tier 1: Force company-wide unified theme
+      if (scheConfig.forceCompanyUnifiedTheme) {
+        const forcedH = holidays.find((h) => h.name === scheConfig.forceCompanyUnifiedTheme);
+        if (forcedH) {
+          return await compileThemeObject(forcedH, userId);
         }
       }
-    }
 
-    if (candidateMatches.length === 0) {
-      // Fallback: If "neutral seasonal" mode is active, or if user is in winter/summer, we can render a gorgeous seasonal default!
-      if (scheConfig.switchNeutralSeasonal) {
+      // Resolve user profile properties
+      const userCountry = await resolveUserCountryCode(userId);
+      const userLang = settings?.language || "en";
+
+      const currentDate = new Date();
+      const currentYear = currentDate.getFullYear();
+
+      const candidateMatches = [];
+
+      for (const h of holidays) {
+        // Sensitivity filters
+        if (h.religion_category === "religious" && !scheConfig.enableReligiousHolidays) {
+          continue; // Religious holidays disabled by admin
+        }
+
+        // Calculate start/end date ranges
+        const { start, end } = getHolidayDateRange(h, currentYear);
+
+        // Check date range overlap
+        if (currentDate >= start && currentDate <= end) {
+          // Validate user localization matching criteria
+          const isGlobal = h.country_code === "global" || !h.country_code;
+          const isUserCountryMatch = h.country_code && h.country_code.toUpperCase() === userCountry;
+
+          if (isUserCountryMatch || isGlobal) {
+            candidateMatches.push({
+              holiday: h,
+              isExactCountryMatch: isUserCountryMatch,
+              weight: isUserCountryMatch ? 10 : 1, // Prioritize Region/Country match
+            });
+          }
+        }
+      }
+
+      if (candidateMatches.length === 0) {
+        // Fallback: If "neutral seasonal" mode is active, or if user is in winter/summer, we can render a gorgeous seasonal default!
+        if (scheConfig.switchNeutralSeasonal) {
+          return getNeutralSeasonalTheme(currentDate, userCountry, userLang);
+        }
+        return { active: false };
+      }
+
+      // Performance and Conflict Handling prioritizing based on:
+      // 1. Region Match
+      // 2. Cultural Significance Level
+      // 3. Company Override Priority
+      candidateMatches.sort((a, b) => {
+        // 1. Region / Country match weight
+        if (b.weight !== a.weight) {
+          return b.weight - a.weight;
+        }
+        // 2. Significance level
+        const sigA = a.holiday.significance_level || 1;
+        const sigB = b.holiday.significance_level || 1;
+        if (sigB !== sigA) {
+          return sigB - sigA;
+        }
+        // 3. Fallback database order
+        return 0;
+      });
+
+      const chosenMatch = candidateMatches[0].holiday;
+
+      // Switch to neutral seasonal theme if admin enabled neutral seasonal overrides for holiday themes
+      if (scheConfig.switchNeutralSeasonal && chosenMatch.religion_category === "religious") {
         return getNeutralSeasonalTheme(currentDate, userCountry, userLang);
       }
-      return { active: false };
-    }
 
-    // Performance and Conflict Handling prioritizing based on:
-    // 1. Region Match
-    // 2. Cultural Significance Level
-    // 3. Company Override Priority
-    candidateMatches.sort((a, b) => {
-      // 1. Region / Country match weight
-      if (b.weight !== a.weight) {
-        return b.weight - a.weight;
-      }
-      // 2. Significance level
-      const sigA = a.holiday.significance_level || 1;
-      const sigB = b.holiday.significance_level || 1;
-      if (sigB !== sigA) {
-        return sigB - sigA;
-      }
-      // 3. Fallback database order
-      return 0;
-    });
-
-    const chosenMatch = candidateMatches[0].holiday;
-
-    // Switch to neutral seasonal theme if admin enabled neutral seasonal overrides for holiday themes
-    if (scheConfig.switchNeutralSeasonal && chosenMatch.religion_category === "religious") {
-      return getNeutralSeasonalTheme(currentDate, userCountry, userLang);
-    }
-
-    return await compileThemeObject(chosenMatch, userId, userLang);
+      return await compileThemeObject(chosenMatch, userId, userLang);
+    }, 120);
   } catch (error) {
     console.error("[SCHE Engine] Error resolving holiday theme:", error);
     return { active: false };

@@ -12,11 +12,26 @@ const Project = require("../models/Project");
 const { uploadToS3 } = require("../lib/s3");
 const { createNotification } = require("../utils/notifications");
 const { requireAuth } = require("../middleware/auth");
-const { computeCostSheetProgress } = require("../lib/expenseStatusHelper");
+const { computeCostSheetProgress, invalidateExpenseStatusCache } = require("../lib/expenseStatusHelper");
+const { cacheDel } = require("../lib/cache");
 
 const { READINESS_WEIGHTS } = CostLineItem;
 
 const router = express.Router();
+
+// Automatically invalidate expense & list caches after successful mutations
+router.use((req, res, next) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.on("finish", () => {
+      if (res.statusCode < 400) {
+        invalidateExpenseStatusCache();
+        void cacheDel("projects:*");
+        void cacheDel("tasks:list:*");
+      }
+    });
+  }
+  next();
+});
 
 const ADMIN_ROLES = ["super-admin", "admin", "manager", "team-lead"];
 const PRIORITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 };

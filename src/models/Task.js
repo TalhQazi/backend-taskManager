@@ -88,6 +88,7 @@ const TaskSchema = new mongoose.Schema(
 TaskSchema.index({ projectId: 1, status: 1 });
 TaskSchema.index({ assignees: 1, status: 1 });
 TaskSchema.index({ createdAt: -1, status: 1 });
+TaskSchema.index({ updatedAt: -1, createdAt: -1 });
 TaskSchema.index({ projectId: 1, createdAt: -1 });
 // Covers the dashboard summary aggregation: it groups over exactly these three
 // fields, so Mongo can satisfy it from the index alone instead of fetching whole
