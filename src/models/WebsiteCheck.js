@@ -13,5 +13,7 @@ const websiteCheckSchema = new mongoose.Schema(
 );
 
 websiteCheckSchema.index({ websiteId: 1, checkedAt: -1 });
+// Automatically expire check logs after 7 days to prevent unbounded DB bloat
+websiteCheckSchema.index({ checkedAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 });
 
 module.exports = mongoose.model("WebsiteCheck", websiteCheckSchema);

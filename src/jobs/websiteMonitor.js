@@ -256,12 +256,12 @@ async function runMonitor() {
   }
 }
 
-// Start cron job (every minute)
+// Start cron job (every 5 minutes to reduce MongoDB write pressure)
 function startWebsiteMonitor() {
-  cron.schedule("* * * * *", () => {
+  cron.schedule("*/5 * * * *", () => {
     runMonitor().catch(err => console.error("Error running WebsiteMonitor:", err));
   });
-  console.log("[WebsiteMonitor] Cron job started.");
+  console.log("[WebsiteMonitor] Cron job started (every 5 minutes).");
 }
 
 module.exports = { startWebsiteMonitor, runMonitor };

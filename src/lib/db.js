@@ -1,12 +1,13 @@
 const mongoose = require("mongoose");
 const dns = require("dns");
 
-// The public resolvers below were pinned to work around a broken resolver on the
-// host. They are process-global and therefore affect every outbound lookup
-// (S3, SMTP, external APIs) and break Docker service-name resolution, so they
-// are now opt-out: set DNS_USE_SYSTEM_RESOLVER=true to fall back to the host's
-// own resolver, which is usually faster.
-if (String(process.env.DNS_USE_SYSTEM_RESOLVER || "").toLowerCase() !== "true") {
+// Only override DNS with public resolvers for Atlas SRV URIs (when not opted out)
+// or when DNS_FORCE_PUBLIC_RESOLVERS=true. Docker-local MongoDB URIs always use
+// the fast container/system resolver so internal service names resolve cleanly.
+const isSrvUri = String(process.env.MONGODB_URI || "").startsWith("mongodb+srv://");
+const forcePublicDns = String(process.env.DNS_FORCE_PUBLIC_RESOLVERS || "").toLowerCase() === "true";
+const useSystemResolver = String(process.env.DNS_USE_SYSTEM_RESOLVER || "").toLowerCase() === "true";
+if (forcePublicDns || (isSrvUri && !useSystemResolver)) {
   dns.setServers(["8.8.8.8", "1.1.1.1"]);
 }
 dns.setDefaultResultOrder("ipv4first");

@@ -9,7 +9,7 @@ const { IDLE_DEFAULTS, DEFAULT_IDLE_EXCLUDED_STATUSES } = require("../constants/
 
 let cached = null;
 let cachedAt = 0;
-const CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 300_000;
 
 /** Load (and lazily create) the singleton settings document. */
 async function getSettings({ fresh = false } = {}) {

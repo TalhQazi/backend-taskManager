@@ -538,7 +538,13 @@ router.get("/", requireAuth, async (req, res, next) => {
               as: "att",
               in: {
                 fileName: "$$att.fileName",
-                url: { $ifNull: ["$$att.url", ""] },
+                url: {
+                  $cond: {
+                    if: { $eq: [{ $substrCP: [{ $ifNull: ["$$att.url", ""] }, 0, 5] }, "data:"] },
+                    then: "",
+                    else: { $ifNull: ["$$att.url", ""] }
+                  }
+                },
                 mimeType: "$$att.mimeType",
                 size: "$$att.size",
                 uploadedAt: "$$att.uploadedAt",
@@ -773,7 +779,13 @@ router.get("/:id", requireAuth, async (req, res, next) => {
             teamLead: 1,
             logo: {
               fileName: { $ifNull: ["$logo.fileName", ""] },
-              url: { $ifNull: ["$logo.url", ""] },
+              url: {
+                $cond: {
+                  if: { $eq: [{ $substrCP: [{ $ifNull: ["$logo.url", ""] }, 0, 5] }, "data:"] },
+                  then: "",
+                  else: { $ifNull: ["$logo.url", ""] }
+                }
+              },
               mimeType: { $ifNull: ["$logo.mimeType", ""] },
               size: { $ifNull: ["$logo.size", 0] },
             },

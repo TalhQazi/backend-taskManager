@@ -530,6 +530,24 @@ router.get("/", requireAuth, async (req, res, next) => {
 
       // When sorting by execution priority, we want NULLs last.
       // Mongo's default sort places nulls first for ascending sorts, so use an aggregate overlay.
+      const stripDataUrl = (att) => {
+        if (!att || typeof att !== "object") return att;
+        const url = typeof att.url === "string" && att.url.startsWith("data:") ? "" : (att.url || "");
+        return { ...att, url };
+      };
+      const sanitizeListTask = (item) => {
+        const out = withId(item);
+        delete out.contributionHistory;
+        delete out.contributors;
+        if (out.attachment) out.attachment = stripDataUrl(out.attachment);
+        if (Array.isArray(out.attachments)) out.attachments = out.attachments.map(stripDataUrl);
+        if (typeof out.introVideoUrl === "string" && out.introVideoUrl.startsWith("data:")) {
+          out.introVideoUrl = "";
+        }
+        const exp = taskExpenseMap.get(String(out.id));
+        return { ...out, expenseSheetStatus: exp?.status || "none", expenseSheetName: exp?.sheetName || "" };
+      };
+
       if (sortQ === "priority") {
         const pipeline = [
           { $match: filter },
@@ -543,18 +561,19 @@ router.get("/", requireAuth, async (req, res, next) => {
           { $sort: { __priorityNull: 1, executionPriority: 1, createdAt: -1 } },
           { $skip: skip },
           { $limit: limit },
-          { $project: { __priorityNull: 0 } },
+          { $project: { __priorityNull: 0, contributionHistory: 0, contributors: 0 } },
         ];
 
         const items = await Task.aggregate(pipeline);
-        return paginatedResponse(items.map((item) => {
-          const out = withId(item);
-          const exp = taskExpenseMap.get(String(out.id));
-          return { ...out, expenseSheetStatus: exp?.status || "none", expenseSheetName: exp?.sheetName || "" };
-        }), total, page, limit);
+        return paginatedResponse(items.map(sanitizeListTask), total, page, limit);
       }
 
-      const items = await Task.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean();
+      const items = await Task.find(filter)
+        .select("-contributionHistory -contributors")
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean();
 
       // Append Dropbox attachment count to task objects
       if (items.length > 0) {
@@ -576,11 +595,7 @@ router.get("/", requireAuth, async (req, res, next) => {
         }
       }
 
-      return paginatedResponse(items.map((item) => {
-        const out = withId(item);
-        const exp = taskExpenseMap.get(String(out.id));
-        return { ...out, expenseSheetStatus: exp?.status || "none", expenseSheetName: exp?.sheetName || "" };
-      }), total, page, limit);
+      return paginatedResponse(items.map(sanitizeListTask), total, page, limit);
     }, 15);
 
     const activeSet = await getActiveMemberTokenSet();
@@ -2055,7 +2070,9 @@ router.patch("/:id/status", requireAuth, async (req, res, next) => {
 
 const handleTaskUpdate = async (req, res, next) => {
   try {
-    console.log("PUT /api/tasks Update Payload:", JSON.stringify(req.body, null, 2));
+    if (process.env.DEBUG_TASKS === "true") {
+      console.log("PUT /api/tasks", req.params.id, "keys:", Object.keys(req.body || {}));
+    }
     const parseData = { ...req.body };
     if (req.body?.assignees !== undefined || req.body?.assignee !== undefined) {
       parseData.assignees = normalizeAssignees(req.body?.assignees ?? req.body?.assignee);
