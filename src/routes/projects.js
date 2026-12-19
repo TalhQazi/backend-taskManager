@@ -529,6 +529,7 @@ router.get("/", requireAuth, async (req, res, next) => {
                 else: { $ifNull: ["$logo.url", ""] }
               }
             },
+            hasLogo: { $gt: [{ $strLenCP: { $ifNull: ["$logo.url", ""] } }, 0] },
             mimeType: { $ifNull: ["$logo.mimeType", ""] },
             size: { $ifNull: ["$logo.size", 0] },
           },
@@ -786,6 +787,7 @@ router.get("/:id", requireAuth, async (req, res, next) => {
                   else: { $ifNull: ["$logo.url", ""] }
                 }
               },
+              hasLogo: { $gt: [{ $strLenCP: { $ifNull: ["$logo.url", ""] } }, 0] },
               mimeType: { $ifNull: ["$logo.mimeType", ""] },
               size: { $ifNull: ["$logo.size", 0] },
             },

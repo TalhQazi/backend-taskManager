@@ -273,10 +273,9 @@ router.post("/backfill-frontend-ids", requireAuth, requireRole(["super-admin", "
 
 router.post("/", requireAuth, async (req, res, next) => {
   try {
-    // Debug logging
-    console.log("[DEBUG] POST /vehicles req.body:", JSON.stringify(req.body, null, 2));
-    console.log("[DEBUG] tagPhotoFileName:", req.body?.tagPhotoFileName);
-    console.log("[DEBUG] tagPhotoDataUrl length:", req.body?.tagPhotoDataUrl?.length);
+    if (process.env.DEBUG_VEHICLES === "true") {
+      console.log("[DEBUG] POST /vehicles keys:", Object.keys(req.body || {}));
+    }
     
     const adminParsed = adminUiSchema.safeParse(req.body);
     if (adminParsed.success) {

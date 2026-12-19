@@ -422,7 +422,7 @@ if (isDev) {
 }
 
 app.use("/uploads", express.static(uploadsDir, {
-  maxAge: "1d",
+  maxAge: "7d",
   etag: true,
   lastModified: true,
 }));
@@ -473,7 +473,7 @@ app.get(["/api/s3-proxy/*", "/api/files/*"], optionalAuth, async (req, res) => {
     if (contentLength) {
       res.set("Content-Length", String(contentLength));
     }
-    res.set("Cache-Control", "public, max-age=86400, immutable"); // Cache for 24h
+    res.set("Cache-Control", "public, max-age=604800, immutable"); // Cache for 7 days
     if (req.headers.origin) {
       res.set("Access-Control-Allow-Origin", req.headers.origin);
       res.set("Access-Control-Allow-Credentials", "true");
