@@ -86,6 +86,37 @@ ActivityLogSchema.index({ actorUserId: 1, createdAt: -1 });
 ActivityLogSchema.index({ action: 1, createdAt: -1 });
 ActivityLogSchema.index({ resourceType: 1, createdAt: -1 });
 
+// Strip oversized inline Base64 data URLs from metadata before persisting so
+// audit logs never bloat MongoDB with multi-megabyte file payloads.
+function sanitizeLogMetadata(val, depth = 0) {
+  if (depth > 8 || val == null) return val;
+  if (typeof val === "string") {
+    if (val.startsWith("data:") && val.length > 200) {
+      return `[data-url-omitted:${val.length}]`;
+    }
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => sanitizeLogMetadata(item, depth + 1));
+  }
+  if (typeof val === "object" && val.constructor === Object) {
+    const out = {};
+    for (const k of Object.keys(val)) {
+      out[k] = sanitizeLogMetadata(val[k], depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+ActivityLogSchema.pre("save", function (next) {
+  if (this.metadata && typeof this.metadata === "object") {
+    this.metadata = sanitizeLogMetadata(this.metadata);
+    this.markModified("metadata");
+  }
+  next();
+});
+
 // Post-save hook to trigger centralized notifications for operational actions
 ActivityLogSchema.post("save", async function (doc) {
   try {

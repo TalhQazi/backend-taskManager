@@ -15,5 +15,7 @@ const serverMetricSchema = new mongoose.Schema(
 
 // Index for efficient timeseries queries
 serverMetricSchema.index({ serverId: 1, recordedAt: -1 });
+// Automatically expire server metrics older than 7 days to prevent unbounded bloat
+serverMetricSchema.index({ recordedAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 });
 
 module.exports = mongoose.model("ServerMetric", serverMetricSchema);

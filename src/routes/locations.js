@@ -217,28 +217,48 @@ router.get("/:id/render-photo", async (req, res) => {
       return res.status(404).send("Not found");
     }
 
+    const rawUrl = String(loc.photoDataUrl).trim();
+
+    // Support migrated local file paths (/uploads/... or /api/s3-proxy/...)
+    if (rawUrl.startsWith("/uploads/") || rawUrl.startsWith("/api/s3-proxy/")) {
+      const path = require("path");
+      const fs = require("fs");
+      const rel = rawUrl.replace(/^\/(uploads|api\/s3-proxy)\//, "").split("?")[0];
+      const uploadsRoot = path.resolve(__dirname, "../../uploads");
+      const filePath = path.resolve(uploadsRoot, rel);
+      if (!filePath.startsWith(uploadsRoot) || !fs.existsSync(filePath)) {
+        return res.status(404).send("Not found");
+      }
+      res.set("Cache-Control", "public, max-age=604800");
+      return res.sendFile(filePath);
+    }
+
+    if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+      return res.redirect(rawUrl);
+    }
+
     let contentType = "image/png";
     let base64Data = "";
 
-    if (loc.photoDataUrl.startsWith("data:")) {
-      const parts = loc.photoDataUrl.split(";base64,");
+    if (rawUrl.startsWith("data:")) {
+      const parts = rawUrl.split(";base64,");
       if (parts.length === 2) {
         contentType = parts[0].replace("data:", "");
         base64Data = parts[1];
       } else {
-         return res.status(400).send("Invalid data URI format");
+        return res.status(400).send("Invalid data URI format");
       }
     } else {
       // Fallback if it's just raw base64 (not recommended but seen in some legacy data)
-      base64Data = loc.photoDataUrl;
+      base64Data = rawUrl;
     }
 
-    const buffer = Buffer.from(base64Data, 'base64');
+    const buffer = Buffer.from(base64Data, "base64");
 
     res.writeHead(200, {
       "Content-Type": contentType,
       "Content-Length": buffer.length,
-      "Cache-Control": "no-cache"
+      "Cache-Control": "public, max-age=86400"
     });
     res.end(buffer);
   } catch (err) {
