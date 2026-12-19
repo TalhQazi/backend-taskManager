@@ -302,46 +302,43 @@ router.post("/", requireAuth, async (req, res, next) => {
 
     const createdTasks = taskDocs.length > 0 ? await Task.insertMany(taskDocs, { ordered: true }) : [];
 
-    await logActivity(
-      req,
-      "PROJECT_CREATE",
-      "project",
-      createdProject._id,
-      createdProject.name,
-      `Created project: ${createdProject.name}`
-    );
-
-    // Send project assignment emails directly — not tied to activity log
-    if (Array.isArray(createdProject.assignees) && createdProject.assignees.length > 0) {
-      void Promise.all(
-        createdProject.assignees.map(assignee =>
-          sendEmailNotification(assignee, "projectAssignment", { 
-            projectName: createdProject.name,
-            description: createdProject.description || "No description provided."
-          })
-            .catch(e => console.error(`[email] projectAssignment to ${assignee}:`, e.message))
-        )
-      );
-    }
-
-    // Extract mentions from description
-    const mentionedUsers = await extractMentions(data.description);
-    if (mentionedUsers.length > 0) {
-      await createNotification({
-        actor: String(req.user?.name || req.user?.username || "System"),
-        actorRole: String(req.user?.role || ""),
-        action: "mentioned you in project",
-        resourceType: "project",
-        resourceName: createdProject.name,
-        assignees: mentionedUsers,
-        details: `"${data.description.length > 50 ? data.description.substring(0, 50) + "..." : data.description}"`,
-        resourceId: String(createdProject._id),
-        category: "MENTIONED",
-      });
-    }
-
     void cacheDel("projects:*");
     void cacheDel("tasks:list:*");
+
+    // Run audit logging, emails, and mention notifications without blocking the HTTP response
+    void Promise.allSettled([
+      logActivity(
+        req,
+        "PROJECT_CREATE",
+        "project",
+        createdProject._id,
+        createdProject.name,
+        `Created project: ${createdProject.name}`
+      ),
+      ...(Array.isArray(createdProject.assignees) && createdProject.assignees.length > 0
+        ? createdProject.assignees.map((assignee) =>
+            sendEmailNotification(assignee, "projectAssignment", {
+              projectName: createdProject.name,
+              description: createdProject.description || "No description provided.",
+            }).catch((e) => console.error(`[email] projectAssignment to ${assignee}:`, e.message))
+          )
+        : []),
+      extractMentions(data.description).then((mentionedUsers) => {
+        if (mentionedUsers.length > 0) {
+          return createNotification({
+            actor: String(req.user?.name || req.user?.username || "System"),
+            actorRole: String(req.user?.role || ""),
+            action: "mentioned you in project",
+            resourceType: "project",
+            resourceName: createdProject.name,
+            assignees: mentionedUsers,
+            details: `"${data.description.length > 50 ? data.description.substring(0, 50) + "..." : data.description}"`,
+            resourceId: String(createdProject._id),
+            category: "MENTIONED",
+          });
+        }
+      }),
+    ]);
 
     return res.status(201).json({
       item: {
